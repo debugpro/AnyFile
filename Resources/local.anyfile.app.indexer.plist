@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>local.anyfile.app.indexer</string>
+    <key>BundleProgram</key><string>Contents/Library/LoginItems/AnyFileIndexer.app/Contents/MacOS/AnyFileIndexer</string>
+    <key>ProgramArguments</key><array><string>AnyFileIndexer</string><string>--background-agent</string></array>
+    <key>AssociatedBundleIdentifiers</key><array><string>local.anyfile.app</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ThrottleInterval</key><integer>10</integer>
+    <!-- Search and first indexing serve a waiting user. Unix-socket IPC does
+         not propagate XPC demand to an Adaptive job. Maintenance queues retain
+         utility QoS; do not clamp the entire search process to Background. -->
+    <key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>

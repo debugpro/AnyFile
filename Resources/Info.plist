@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleLocalizations</key>
+	<array><string>en</string></array>
+	<key>CFBundleDisplayName</key>
+	<string>AnyFile</string>
+	<key>CFBundleExecutable</key>
+	<string>AnyFile</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.anyfile.app</string>
+	<key>CFBundleName</key>
+	<string>AnyFile</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.2.41</string>
+	<key>CFBundleVersion</key>
+	<string>43</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>AnyFile indexes filenames on your Desktop so you can find them quickly.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>AnyFile indexes filenames in Documents so you can find them quickly.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>AnyFile indexes filenames in Downloads so you can find them quickly.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>AnyFile indexes filenames on your external drives so you can search them.</string>
+	<key>NSSupportsAutomaticTermination</key>
+	<false/>
+</dict>
+</plist>

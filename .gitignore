@@ -1,0 +1,43 @@
+# Local builds, distributions, indexes and generated measurements
+.build/
+.swiftpm/
+dist/
+.local-index/
+AnyFileIndex/
+EverythingMacIndex/
+/benchmarks/
+*.emseg
+*.emdelta
+*.sqlite
+*.sqlite-*
+*.sock
+*.log
+
+# Local development history and backup records
+/CLEANUP.json
+/ARCHITECTURE.md
+/ROADMAP.md
+/BENCHMARKS.md
+/THIRD_PARTY_NOTICES.md
+
+# Publish only the maintained build and regression entry points
+/scripts/*
+!/scripts/swift.sh
+!/scripts/build-app.sh
+!/scripts/package-app.sh
+!/scripts/test-scan-cli.py
+!/scripts/test-persistence-cli.py
+!/scripts/test-app-service.py
+!/scripts/test-background-agent.py
+
+# Editor/OS/Python caches and local credentials
+.DS_Store
+__pycache__/
+*.py[cod]
+.env
+.env.*
+*.p12
+*.pfx
+*.pem
+*.key
+*.mobileprovision
