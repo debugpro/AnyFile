@@ -2,7 +2,7 @@
 
 Native macOS filename search with a persistent local index and an independent background indexer.
 
-Current source preview: **0.2.64 / build 66**. Requires macOS 14 or later. The preview has been tested on Apple Silicon. This repository contains source, build scripts and regression tests; application binaries and indexes are not committed.
+Current source preview: **0.2.65 / build 67**. Requires macOS 14 or later. The preview has been tested on Apple Silicon. This repository contains source, build scripts and regression tests; application binaries and indexes are not committed.
 
 ## Upgrading from the 0.2.41 release
 
@@ -13,6 +13,12 @@ Current source preview: **0.2.64 / build 66**. Requires macOS 14 or later. The p
 3. Replace the old app with the new version, open it, follow the access instructions, and let it build a new index.
 
 This is the upgrade procedure for the public 0.2.41 release. The reader retains support for several older internal formats, but that is not a guarantee of seamless migration from every preview. Index formats did not change between 0.2.59 and 0.2.61, so users already on those previews do not need to rebuild solely for this update. Ad hoc signing can cause the access setup reminder to appear again after an upgrade, even when an existing index can be restored.
+
+## 0.2.65 update
+
+Known file additions and removals publish before a required full reconciliation starts or retries, rather than being discarded with the watcher inbox. Shallow directory events received during a sweep are replayed against its candidate instead of automatically invalidating it and starting another sweep. Dropped events and ambiguous coverage still require repair, and pending repairs retain non-resumable recovery cursors.
+
+The saved-index format is unchanged. Keep your existing `AnyFileIndex`.
 
 ## 0.2.64 update
 

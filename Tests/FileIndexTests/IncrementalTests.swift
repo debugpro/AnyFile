@@ -407,7 +407,7 @@ final class IncrementalTests: XCTestCase {
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
         let hooks = ResidentTestHooks(backgroundScanned: {
             entered.signal(); _ = release.wait(timeout: .now() + 10)
-        })
+        }, suppressNativeEvents: true)
         let resident = try ResidentIndex(store: store, root: root.path, limit: 1000, strict: false,
                                          reconcileSeconds: 300, backgroundStartup: true, hooks: hooks)
         defer { release.signal(); resident.stop() }
@@ -444,6 +444,75 @@ final class IncrementalTests: XCTestCase {
         defer { restarted.stop() }
         XCTAssertEqual(try restarted.view().0.path(for: XCTUnwrap(movedID)), root.path + "/renamed/nested.txt")
     }
+    func testPendingPreciseChangesDoNotPreventRootRebinding() throws {
+        try put("old.txt")
+        let resident = try ResidentIndex(store: store, root: root.path, limit: 1000, strict: false,
+            reconcileSeconds: 300, backgroundStartup: true, hooks: ResidentTestHooks(suppressNativeEvents: true))
+        defer { resident.stop() }
+        try waitFor(resident) { $0.fullScans == 1 }
+        try FileManager.default.moveItem(at: root, to: base.appendingPathComponent("previous-root"))
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        try put("new.txt")
+        resident.receive([FileEvent(path: root.path, flags: UInt32(kFSEventStreamEventFlagRootChanged)),
+            FileEvent(path: root.path + "/new.txt", flags: 0)])
+        try waitFor(resident) { $0.fullScans == 2 }
+        let snapshot = try resident.view().0
+        XCTAssertEqual(Set((0..<snapshot.count).map { snapshot.path(at: $0) }), [root.path + "/new.txt"])
+        XCTAssertNil(resident.status().lastError)
+    }
+
+    func testShallowRootEventsReplayWithoutRestartingBackgroundSweep() throws {
+        try put("removed.txt")
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let hooks = ResidentTestHooks(backgroundScanned: {
+            entered.signal(); _ = release.wait(timeout: .now() + 10)
+        }, suppressNativeEvents: true)
+        let resident = try ResidentIndex(store: store, root: root.path, limit: 1000, strict: false,
+            reconcileSeconds: 300, backgroundStartup: true, hooks: hooks)
+        defer { release.signal(); resident.stop() }
+        try waitFor(resident) { $0.fullScans == 1 }
+        resident.receive([FileEvent(path: root.path, flags: UInt32(kFSEventStreamEventFlagUserDropped))])
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("removed.txt"))
+        try put("created/nested.txt")
+        resident.receive([FileEvent(path: root.path, flags: UInt32(kFSEventStreamEventFlagItemIsDir))])
+        try waitFor(resident) { $0.incrementalBatches > 0 }
+        let live = try resident.view().0
+        let expected = Set(["created", "created/nested.txt"].map { root.path + "/" + $0 })
+        XCTAssertEqual(Set((0..<live.count).map { live.path(at: $0) }), expected)
+        release.signal()
+        try waitFor(resident) { $0.fullScans == 2 && $0.reconciling == false }
+        let final = try resident.view().0
+        XCTAssertEqual(Set((0..<final.count).map { final.path(at: $0) }), expected)
+        XCTAssertEqual(entered.wait(timeout: .now() + 0.1), .timedOut, "a shallow event must not restart the sweep")
+    }
+
+    func testPreciseChangesPublishBeforeRequiredSweepStarts() throws {
+        try put("removed.txt")
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let hooks = ResidentTestHooks(backgroundScanned: {
+            entered.signal(); _ = release.wait(timeout: .now() + 10)
+        }, suppressNativeEvents: true)
+        let resident = try ResidentIndex(store: store, root: root.path, limit: 1000, strict: false,
+            reconcileSeconds: 300, backgroundStartup: true, hooks: hooks)
+        defer { release.signal(); resident.stop() }
+        try waitFor(resident) { $0.fullScans == 1 }
+        try FileManager.default.removeItem(at: root.appendingPathComponent("removed.txt"))
+        for name in ["abc321a", "abc321b", "abc321c"] {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: false)
+        }
+        resident.receive([FileEvent(path: root.path, flags: UInt32(kFSEventStreamEventFlagUserDropped))] +
+            ["removed.txt", "abc321a", "abc321b", "abc321c"].map { FileEvent(path: root.path + "/" + $0, flags: 0) })
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+        let snapshot = try resident.view().0
+        XCTAssertEqual(Set((0..<snapshot.count).map { snapshot.path(at: $0) }),
+            Set(["abc321a", "abc321b", "abc321c"].map { root.path + "/" + $0 }))
+        XCTAssertGreaterThan(resident.status().incrementalBatches, 0)
+        XCTAssertEqual(resident.status().durableEventID, 0)
+        release.signal()
+        try waitFor(resident) { $0.fullScans == 2 && $0.reconciling == false }
+    }
+
     func testInvalidatedSweepDoesNotBlockLaterPreciseCreateAndDeleteEvents() throws {
         try put("stable.txt"); try put("removed.txt")
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)

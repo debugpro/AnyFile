@@ -48,6 +48,7 @@ public final class ResidentIndex {
     private var lastCompactionAttempt: SnapshotToken?
     private var reconciliationID: UUID?
     private var reconciliationPaths = Set<String>()
+    private var reconciliationShallowPaths = Set<String>()
     private var reconciliationInvalidated = false
     private let publication = NSLock()
     private var current: PagedFileIndexSnapshot?
@@ -708,10 +709,16 @@ public final class ResidentIndex {
         for rawPath in shallow {
             if let path = tree.normalizedEventPath(rawPath) {
                 shallowDirty.insert(path)
-                // Startup handles these before starting background reconciliation.
-                // If injected during a sweep, invalidate it rather than publish an
-                // incomplete replay; normal live streams remain file-level.
-                if reconciliationID != nil { reconciliationInvalidated = true }
+                // Root metadata and coalesced directory events can arrive during
+                // every sweep. Replay their direct children instead of repeatedly
+                // discarding an otherwise usable full scan.
+                if reconciliationID != nil && !reconciliationInvalidated {
+                    reconciliationShallowPaths.insert(path)
+                    if reconciliationShallowPaths.count + reconciliationPaths.count > 4096 {
+                        reconciliationInvalidated = true
+                        reconciliationShallowPaths.removeAll()
+                    }
+                }
             }
         }
         if dirty.count + shallowDirty.count > 4096 {
@@ -748,7 +755,7 @@ public final class ResidentIndex {
         if backgroundWork, tree != nil, identityBinding?.preservesIdentity(binding!) == true {
             let id = UUID(), root = root, storage = writer.storage, limit = limit, strict = strict
             let reference = tree!.entries, hook = hooks.backgroundScanned
-            reconciliationID = id; reconciliationPaths.removeAll(); reconciliationInvalidated = false
+            reconciliationID = id; reconciliationPaths.removeAll(); reconciliationShallowPaths.removeAll(); reconciliationInvalidated = false
             updateInfo { $0.reconciling = true; $0.scannedEntries = 0; $0.state = "watching" }
             scanQueue.async { [weak self] in
                 let result = Result { try DirectoryIndexer.referencedScan(root: root, excluding: storage, limit: limit,
@@ -759,7 +766,8 @@ public final class ResidentIndex {
                     guard let self, !self.stopped, self.reconciliationID == id else { return }
                     self.drainInbox(scheduleWork: false)
                     let paths = self.reconciliationPaths, invalidated = self.reconciliationInvalidated
-                    self.reconciliationID = nil; self.reconciliationPaths.removeAll()
+                    let shallow = self.reconciliationShallowPaths
+                    self.reconciliationID = nil; self.reconciliationPaths.removeAll(); self.reconciliationShallowPaths.removeAll()
                     // Keep the activity visible through the final merge and transaction.
                     // A nested-mount fallback may already have started another sweep.
                     defer {
@@ -772,7 +780,8 @@ public final class ResidentIndex {
                         return
                     }
                     do {
-                        try self.finishReconciliation(.referenced(result.get()), began: began, scannedAt: scannedAt, replaying: paths)
+                        try self.finishReconciliation(.referenced(result.get()), began: began, scannedAt: scannedAt,
+                            replaying: paths, shallowDirectories: shallow)
                         if self.full || !self.dirty.isEmpty || !self.shallowDirty.isEmpty { self.schedule() }
                     } catch { self.retryReconciliation(error) }
                 }
@@ -792,7 +801,7 @@ public final class ResidentIndex {
         try finishReconciliation(.full(scanned), began: began, scannedAt: scannedAt)
     }
     private func finishReconciliation(_ scan: DirectoryScan, began: Double, scannedAt: Double,
-                                      replaying paths: Set<String> = []) throws {
+                                      replaying paths: Set<String> = [], shallowDirectories: Set<String> = []) throws {
         guard let writer else { return }
         let scanned = scan.summary
         guard scanned.root == root else { throw invalidIndex("watched root resolved to a different path") }
@@ -806,7 +815,7 @@ public final class ResidentIndex {
         try retryInitialDeviceBoundary()
         deviceBoundaryCutoff = nil
         let prior = identityBinding?.preservesIdentity(binding!) == true ? tree : nil
-        if prior == nil, paths.isEmpty {
+        if prior == nil, paths.isEmpty, shallowDirectories.isEmpty {
             guard case .full(let initial) = scan else { throw invalidIndex("reference scan identity changed") }
             let source = try CanonicalMappedBaseSource(initial: initial)
             let canonicalAt = monotonicMilliseconds()
@@ -857,9 +866,9 @@ public final class ResidentIndex {
         // The sweep may have read a directory before a live change was committed. Re-read
         // every intervening event scope before comparing with the newest published tree.
         var touched = replacement.changedPaths
-        if !paths.isEmpty {
+        if !paths.isEmpty || !shallowDirectories.isEmpty {
             _ = try replacement.refresh(paths: paths, limit: limit, bestEffort: !strict,
-                changeBudget: hooks.changeCaptureBudget)
+                shallowDirectories: shallowDirectories, changeBudget: hooks.changeCaptureBudget)
             touched.formUnion(replacement.changedPaths)
         }
         try validateRoot()
@@ -938,7 +947,16 @@ public final class ResidentIndex {
         if full && reconciliationID != nil && dirty.isEmpty && shallowDirty.isEmpty { return }
         // An inaccessible directory is normal during best-effort indexing. Readable
         // changes must not turn every event into another complete disk scan.
-        let needsFull = full && reconciliationID == nil
+        // Publish known changes before starting (or retrying) the slow repair.
+        // startWatcher resets its inbox; consuming these paths as part of a
+        // candidate that can later be invalidated would lose their live update.
+        var needsFull = full && reconciliationID == nil && dirty.isEmpty && shallowDirty.isEmpty
+        if full && reconciliationID == nil && !needsFull {
+            // Precise paths only apply to the captured root identity. Rebind a
+            // replaced root/event journal instead of retrying an invalid binding
+            // forever while fresh native callbacks keep adding paths.
+            do { try validateRoot() } catch { needsFull = true }
+        }
         // Never split a required repair, an active scan replay or mixed work.
         // Each turn yields back to status/search and newly arriving events.
         var paths = dirty
@@ -955,12 +973,12 @@ public final class ResidentIndex {
         let hasRemaining = !dirty.isEmpty
         updateInfo { $0.state = "updating" }
         do {
-            try validateRoot()
             if needsFull {
                 // Also repairs a stream invalidated by root replacement/unmount.
                 try startWatcher(perDevice: perDevice)
                 try reconcile()
             } else {
+                try validateRoot()
                 let began = monotonicMilliseconds(), startedAt = Date()
                 // Until a required full reconciliation finishes, never persist a resumable
                 // cursor that could skip the missing events after an unexpected exit.
@@ -973,9 +991,9 @@ public final class ResidentIndex {
                         lastFullScan: durable?.lastFullScan ?? lastFullScan,
                         hostScope: durable?.hostScope ?? hostScope, volumeCheckpoint: durable?.volumeCheckpoint)
                 } else {
-                    position = RecoveryPosition(binding: binding!, eventID: reconciliationID == nil && recoveryValidated ? pendingID : 0,
+                    position = RecoveryPosition(binding: binding!, eventID: !full && reconciliationID == nil && recoveryValidated ? pendingID : 0,
                         lastFullScan: lastFullScan, hostScope: hostScope,
-                        volumeCheckpoint: reconciliationID == nil && recoveryValidated ? volumeScope.map {
+                        volumeCheckpoint: !full && reconciliationID == nil && recoveryValidated ? volumeScope.map {
                             VolumeEventCheckpoint(scope: $0, cursors: pendingVolumeIDs)
                         } : nil)
                 }
@@ -1013,7 +1031,7 @@ public final class ResidentIndex {
             retryReconciliation(error)
             return
         }
-        if !full && (!dirty.isEmpty || !shallowDirty.isEmpty) { schedule(delay: 0.01) }
+        if !dirty.isEmpty || !shallowDirty.isEmpty || (full && reconciliationID == nil) { schedule(delay: 0.01) }
         hooks.incrementalBatchFinished?(status())
     }
     /// Metadata/content events frequently leave the indexed row unchanged.
