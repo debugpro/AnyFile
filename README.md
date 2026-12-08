@@ -2,7 +2,7 @@
 
 Native macOS filename search with a persistent local index and an independent background indexer.
 
-Current source preview: **0.2.61 / build 63**. Requires macOS 14 or later. The preview has been tested on Apple Silicon. This repository contains source, build scripts and regression tests; application binaries and indexes are not committed.
+Current source preview: **0.2.62 / build 64**. Requires macOS 14 or later. The preview has been tested on Apple Silicon. This repository contains source, build scripts and regression tests; application binaries and indexes are not committed.
 
 ## Upgrading from the 0.2.41 release
 
@@ -13,6 +13,12 @@ Current source preview: **0.2.61 / build 63**. Requires macOS 14 or later. The p
 3. Replace the old app with the new version, open it, follow the access instructions, and let it build a new index.
 
 This is the upgrade procedure for the public 0.2.41 release. The reader retains support for several older internal formats, but that is not a guarantee of seamless migration from every preview. Index formats did not change between 0.2.59 and 0.2.61, so users already on those previews do not need to rebuild solely for this update. Ad hoc signing can cause the access setup reminder to appear again after an upgrade, even when an existing index can be restored.
+
+## 0.2.62 update
+
+Pure deletion queues with more than 128 independent missing scopes publish in batches, yielding between transactions. Intermediate commits retain the preceding durable event cursors so a restart can replay unfinished work. New events invalidate the deletion-only plan; mixed changes and directory-move processing remain together. Single large subtrees and dropped-event repairs are not divided by this policy.
+
+**The saved-index format is unchanged from 0.2.61. No index reset is needed when upgrading from 0.2.59–0.2.61 for this update.** Each batch uses the existing manifest, segment and recovery encodings.
 
 ## Changes since 0.2.41
 

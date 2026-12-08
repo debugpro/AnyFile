@@ -580,6 +580,118 @@ final class IncrementalTests: XCTestCase {
         try put("after.docx")
         try waitFor(resident) { $0.lastError == nil && $0.manifest?.entryCount == 2 }
     }
+    func testStopAfterFirstDeletionBatchReplaysRemainingWorkOnRestart() throws {
+        for mode in 0..<3 {
+            for i in 0..<300 { try put("batch/item-\(i).txt") }
+            try put("stable.txt")
+            let first = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+            var once = true
+            var hooks = ResidentTestHooks(suppressNativeEvents: true)
+            hooks.forceHostEvents = mode == 1
+            hooks.forceVolumeEvents = mode == 2
+            hooks.incrementalBatchFinished = { _ in
+                if once { once = false; first.signal(); _ = release.wait(timeout: .now() + 10) }
+            }
+            let resident = try ResidentIndex(store: store, root: root.path, limit: 1000, strict: false,
+                reconcileSeconds: 300, backgroundStartup: false, hooks: hooks)
+            defer { release.signal(); resident.stop() }
+            let held = try resident.view().0
+            let stableRow = try XCTUnwrap((0..<held.count).first { held.path(at: $0) == root.path + "/stable.txt" })
+            let stableID = try XCTUnwrap(held.identity(at: stableRow))
+            let cursor = resident.status().durableEventID
+            let prior: RecoveryState
+            do {
+                let database = try ManifestDatabase(path: store.directory.appendingPathComponent("manifest.sqlite").path, writable: false)
+                prior = try XCTUnwrap(database.recoveryHeader())
+            }
+            for i in 0..<300 { try FileManager.default.removeItem(at: root.appendingPathComponent("batch/item-\(i).txt")) }
+            resident.receive((0..<300).map { FileEvent(path: root.path + "/batch/item-\($0).txt", flags: 0) })
+            XCTAssertEqual(first.wait(timeout: .now() + 5), .success)
+            XCTAssertEqual(resident.status().manifest?.entryCount, 174)
+            do {
+                let database = try ManifestDatabase(path: store.directory.appendingPathComponent("manifest.sqlite").path, writable: false)
+                let partial = try XCTUnwrap(database.recoveryHeader())
+                XCTAssertEqual(partial.eventID, cursor)
+                XCTAssertEqual(partial.hostScope, prior.hostScope)
+                XCTAssertEqual(partial.volumeCheckpoint, prior.volumeCheckpoint)
+                XCTAssertEqual(partial.lastFullScan, prior.lastFullScan)
+                XCTAssertEqual(try database.current()?.entryCount, 174)
+            }
+            // stop() queues behind the paused first batch, ahead of its next timer.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { release.signal() }
+            resident.stop()
+            var restartHooks = ResidentTestHooks()
+            restartHooks.forceHostEvents = mode == 1
+            restartHooks.forceVolumeEvents = mode == 2
+            let restarted = try ResidentIndex(store: store, root: root.path, limit: 1000, strict: false,
+                reconcileSeconds: 300, backgroundStartup: false, hooks: restartHooks)
+            defer { restarted.stop() }
+            try waitFor(restarted) { $0.manifest?.entryCount == 2 }
+            XCTAssertEqual(try restarted.view().0.path(for: stableID), root.path + "/stable.txt")
+            XCTAssertEqual(held.count, 302)
+            XCTAssertEqual(try store.load().manifest.entryCount, 2)
+        }
+    }
+
+    func testNewCreateDuringDeletionBatchesInvalidatesDeletionOnlyPlan() throws {
+        for i in 0..<300 { try put("batch/item-\(i).txt") }
+        try put("stable.txt")
+        let first = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var counts: [Int] = []
+        var hooks = ResidentTestHooks(suppressNativeEvents: true)
+        hooks.incrementalBatchFinished = { status in
+            lock.lock(); counts.append(status.manifest!.entryCount); let pause = counts.count == 1; lock.unlock()
+            if pause { first.signal(); _ = release.wait(timeout: .now() + 10) }
+        }
+        let resident = try ResidentIndex(store: store, root: root.path, limit: 1000, strict: false,
+            reconcileSeconds: 300, backgroundStartup: false, hooks: hooks)
+        defer { release.signal(); resident.stop() }
+        let scans = resident.status().fullScans
+        for i in 0..<300 { try FileManager.default.removeItem(at: root.appendingPathComponent("batch/item-\(i).txt")) }
+        resident.receive((0..<300).map { FileEvent(path: root.path + "/batch/item-\($0).txt", flags: 0) })
+        XCTAssertEqual(first.wait(timeout: .now() + 5), .success)
+        try put("late-created.txt")
+        resident.receive([FileEvent(path: root.path + "/late-created.txt", flags: 0)])
+        release.signal()
+        try waitFor(resident) { status in
+            lock.lock(); defer { lock.unlock() }
+            return status.manifest?.entryCount == 3 && counts.count == 2
+        }
+        lock.lock(); let actual = counts; lock.unlock()
+        XCTAssertEqual(actual, [174, 3], "mixed work must leave the deletion-only plan")
+        XCTAssertEqual(resident.status().fullScans, scans)
+    }
+
+    func testDeletionBatchesPublishPartialCountsWithoutAdvancingCheckpoint() throws {
+        for i in 0..<300 { try put("batch/item-\(i).txt") }
+        try put("stable.txt")
+        let lock = NSLock()
+        var samples: [(Int, UInt64)] = []
+        var hooks = ResidentTestHooks(suppressNativeEvents: true)
+        hooks.incrementalBatchFinished = { status in
+            lock.lock(); samples.append((status.manifest!.entryCount, status.durableEventID)); lock.unlock()
+        }
+        let resident = try ResidentIndex(store: store, root: root.path, limit: 1000, strict: false,
+            reconcileSeconds: 300, backgroundStartup: false, hooks: hooks)
+        defer { resident.stop() }
+        let cursor = resident.status().durableEventID
+        let scans = resident.status().fullScans
+        let held = try resident.view().0
+        for i in 0..<300 { try FileManager.default.removeItem(at: root.appendingPathComponent("batch/item-\(i).txt")) }
+        resident.receive((0..<300).map { FileEvent(path: root.path + "/batch/item-\($0).txt", flags: 0) })
+        try waitFor(resident) { status in
+            lock.lock(); defer { lock.unlock() }
+            return status.manifest?.entryCount == 2 && status.pendingPaths == 0 && samples.count == 3
+        }
+        lock.lock(); let observed = samples; lock.unlock()
+        XCTAssertEqual(observed.map { $0.0 }, [174, 46, 2])
+        XCTAssertEqual(observed.dropLast().map { $0.1 }, [cursor, cursor])
+        XCTAssertEqual(resident.status().fullScans, scans)
+        XCTAssertEqual(held.count, 302)
+        XCTAssertEqual(try store.load().manifest.entryCount, 2)
+    }
+
     func testNestedDeletionBurstUpdatesCountWithoutFullSweep() throws {
         for i in 0..<64 { try put("batch/item-\(i).txt") }
         try put("stable/keep.txt")

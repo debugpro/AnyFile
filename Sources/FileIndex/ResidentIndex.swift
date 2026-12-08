@@ -25,6 +25,7 @@ struct ResidentTestHooks {
     var recordReconciliationPlanChosen: ((Bool) -> Void)?
     var changeCaptureBudget: ChangePathBudget? = .resident
     var incrementalCoordinatePlanChosen: ((Bool) -> Void)?
+    var incrementalBatchFinished: ((ResidentStatus) -> Void)?
 }
 
 /// Serialized updates and a short publication lock. Search owns a complete immutable generation.
@@ -59,6 +60,7 @@ public final class ResidentIndex {
     private var tree: IncrementalTree?
     private var dirty = Set<String>()
     private var shallowDirty = Set<String>()
+    private var verifiedDeletionPaths: Set<String>?
     private var full = false
     private var scheduled = false
     private var pendingCheckpoint: RecoveryState?
@@ -674,6 +676,7 @@ public final class ResidentIndex {
         incomingVolumeIDs.removeAll(keepingCapacity: true)
         ingressLock.unlock()
         guard !stopped, let tree else { return }
+        if force || !events.isEmpty || !shallow.isEmpty { verifiedDeletionPaths = nil }
         if reconciliationID != nil && force { reconciliationInvalidated = true }
         if perDevice || hostScope != nil { pendingID = max(pendingID, id) }; full = full || force
         for (key, id) in volumeIDs { pendingVolumeIDs[key] = max(pendingVolumeIDs[key] ?? 0, id) }
@@ -931,8 +934,21 @@ public final class ResidentIndex {
         if full && reconciliationID != nil { return }
         // An inaccessible directory is normal during best-effort indexing. Readable
         // changes must not turn every event into another complete disk scan.
-        let paths = dirty, shallow = shallowDirty, needsFull = full
-        dirty.removeAll(); shallowDirty.removeAll(); full = false
+        let needsFull = full
+        // Never split a required repair, an active scan replay or mixed work.
+        // Each turn yields back to status/search and newly arriving events.
+        var paths = dirty
+        let shallow = shallowDirty
+        if !needsFull && reconciliationID == nil && shallow.isEmpty {
+            let verified = verifiedDeletionPaths == paths
+            if let batch = deletionBatch(paths, missing: verified ? { _ in true } : isConfirmedMissing) {
+                paths = batch
+                verifiedDeletionPaths = dirty.subtracting(batch)
+            } else { verifiedDeletionPaths = nil }
+        } else { verifiedDeletionPaths = nil }
+        dirty.subtract(paths); shallowDirty.removeAll(); full = false
+        if needsFull { dirty.removeAll() }
+        let hasRemaining = !dirty.isEmpty
         updateInfo { $0.state = "updating" }
         do {
             try validateRoot()
@@ -944,11 +960,21 @@ public final class ResidentIndex {
                 let began = monotonicMilliseconds(), startedAt = Date()
                 // Until a required full reconciliation finishes, never persist a resumable
                 // cursor that could skip the missing events after an unexpected exit.
-                let position = RecoveryPosition(binding: binding!, eventID: reconciliationID == nil && recoveryValidated ? pendingID : 0,
-                    lastFullScan: lastFullScan, hostScope: hostScope,
-                    volumeCheckpoint: reconciliationID == nil && recoveryValidated ? volumeScope.map {
-                        VolumeEventCheckpoint(scope: $0, cursors: pendingVolumeIDs)
-                    } : nil)
+                let position: RecoveryPosition
+                if hasRemaining {
+                    // Publication may advance, but replay must still cover the
+                    // unprocessed suffix after a crash or an orderly stop.
+                    let durable = try writer.recoveryHeader()
+                    position = RecoveryPosition(binding: binding!, eventID: durable?.eventID ?? 0,
+                        lastFullScan: durable?.lastFullScan ?? lastFullScan,
+                        hostScope: durable?.hostScope ?? hostScope, volumeCheckpoint: durable?.volumeCheckpoint)
+                } else {
+                    position = RecoveryPosition(binding: binding!, eventID: reconciliationID == nil && recoveryValidated ? pendingID : 0,
+                        lastFullScan: lastFullScan, hostScope: hostScope,
+                        volumeCheckpoint: reconciliationID == nil && recoveryValidated ? volumeScope.map {
+                            VolumeEventCheckpoint(scope: $0, cursors: pendingVolumeIDs)
+                        } : nil)
+                }
                 let inspected = try replacement.refresh(paths: paths, limit: limit, bestEffort: !strict,
                     shallowDirectories: shallow, changeBudget: hooks.changeCaptureBudget)
                 try validateRoot()
@@ -981,7 +1007,10 @@ public final class ResidentIndex {
             }
         } catch {
             retryReconciliation(error)
+            return
         }
+        if !full && (!dirty.isEmpty || !shallowDirty.isEmpty) { schedule(delay: 0.01) }
+        hooks.incrementalBatchFinished?(status())
     }
     /// Metadata/content events frequently leave the indexed row unchanged.
     /// Coalesce only their cursors; actual file-index edits stay durable before
@@ -1024,6 +1053,7 @@ public final class ResidentIndex {
     }
 
     private func retryReconciliation(_ error: Error) {
+        verifiedDeletionPaths = nil
         // No failed candidate is published. Retry even without another filesystem event.
         full = true
         recoveryValidated = false
