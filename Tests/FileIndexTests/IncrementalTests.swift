@@ -319,14 +319,14 @@ final class IncrementalTests: XCTestCase {
         }
         XCTAssertEqual(result.resultState, mapped ? "ready" : "failed",
             "Strict queries require fully validated identities, available immediately only in mapped recovery")
-        let folder = root.appendingPathComponent("kepeng123")
+        let folder = root.appendingPathComponent("samplefolder123")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         resident.receive([FileEvent(path: folder.path, flags: 0)])
         release.signal()
         try waitFor(resident) { $0.manifest?.entryCount == 2 && $0.restoringIdentities == false }
         let ready = try resident.view().0
         XCTAssertEqual(ready.path(for: try XCTUnwrap(original)), root.path + "/stable.txt")
-        let hits = try BrowseResult(snapshot: ready, status: resident.status(), query: "*kepeng*", sort: .name,
+        let hits = try BrowseResult(snapshot: ready, status: resident.status(), query: "*samplefolder*", sort: .name,
                                     ascending: true, selection: nil, cancellation: CancellationToken())
         XCTAssertEqual(try hits.hits(offset: 0, count: 10).map(\.path), [folder.path])
         XCTAssertEqual(early.0.identity(at: 0), mapped ? original : nil, "the earlier snapshot remains immutable")
@@ -348,7 +348,7 @@ final class IncrementalTests: XCTestCase {
         }
         XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
         XCTAssertEqual(resident.status().compacting, true)
-        let folder = root.appendingPathComponent("kepeng123")
+        let folder = root.appendingPathComponent("samplefolder123")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         resident.receive([FileEvent(path: folder.path, flags: 0)])
         try waitFor(resident) { $0.manifest?.entryCount == 10 }
@@ -356,7 +356,7 @@ final class IncrementalTests: XCTestCase {
         let identity = try XCTUnwrap(live.identities?.identity(at: folder.path))
         let pinned = try BrowseResult(snapshot: live, status: liveStatus, query: "", sort: .size,
             ascending: true, selection: identity, cancellation: CancellationToken())
-        XCTAssertEqual(try live.query(SearchRequest(literal: "kepeng123")).totalCount, 1)
+        XCTAssertEqual(try live.query(SearchRequest(literal: "samplefolder123")).totalCount, 1)
         XCTAssertEqual(resident.status().compacting, true, "folder publication must not wait for compaction")
         release.signal()
         try waitFor(resident) { $0.compacting == false && ($0.manifest?.deltas?.count ?? 0) < 8 }
@@ -417,16 +417,16 @@ final class IncrementalTests: XCTestCase {
         resident.receive([FileEvent(path: root.path, flags: UInt32(kFSEventStreamEventFlagUserDropped))])
         XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
         XCTAssertTrue(resident.status().reconciling == true)
-        try FileManager.default.createDirectory(at: root.appendingPathComponent("kepeng123"), withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("samplefolder123"), withIntermediateDirectories: false)
         try FileManager.default.moveItem(at: root.appendingPathComponent("old"), to: root.appendingPathComponent("renamed"))
         try FileManager.default.removeItem(at: root.appendingPathComponent("deleted.txt"))
-        let changes = ["kepeng123", "old", "renamed", "deleted.txt"]
+        let changes = ["samplefolder123", "old", "renamed", "deleted.txt"]
         resident.receive(changes.map { FileEvent(path: root.path + "/" + $0, flags: 0) })
         try waitFor(resident) { $0.incrementalBatches > 0 }
         XCTAssertTrue(resident.status().reconciling == true, "updates complete while the sweep is blocked")
         let live = try resident.view().0
         let paths = Set((0..<live.count).map { live.path(at: $0) })
-        XCTAssertTrue(paths.contains(root.path + "/kepeng123"))
+        XCTAssertTrue(paths.contains(root.path + "/samplefolder123"))
         XCTAssertFalse(paths.contains(root.path + "/deleted.txt"))
         XCTAssertEqual(live.path(for: try XCTUnwrap(movedID)), root.path + "/renamed/nested.txt")
         XCTAssertEqual(resident.status().durableEventID, 0, "in-flight repair cannot advance a resumable cursor")

@@ -229,19 +229,19 @@ with tempfile.TemporaryDirectory(prefix='em-app-', dir='/private/tmp') as tempor
             wait_for(lambda: call(db, '报告', top=1000)['total'] == 620 and
                      call(db, '报告-0005')['hits'][0]['size'] == len(original_bytes), 'predecessor fixture cleanup')
             # Regression: a new empty directory appears for an unchanged wildcard query.
-            empty_job, empty = browse(query='*kepeng*')
+            empty_job, empty = browse(query='*samplefolder*')
             assert empty['total'] == 0
-            created = root / 'kepeng123'
+            created = root / 'samplefolder123'
             created.mkdir()
-            wait_for(lambda: call(db, 'kepeng')['total'] == 1, 'empty folder create')
+            wait_for(lambda: call(db, 'samplefolder')['total'] == 1, 'empty folder create')
             assert rpc(db, 'page', client=client, resultID=empty_job, offset=0, pageSize=1)['total'] == 0
-            _, fresh = browse(query='*kepeng*')
+            _, fresh = browse(query='*samplefolder*')
             assert fresh['total'] == 1 and fresh['hits'][0]['path'] == str(created)
-            moved = root / 'kepeng456'
+            moved = root / 'samplefolder456'
             created.rename(moved)
-            wait_for(lambda: call(db, 'kepeng')['hits'][0]['path'] == str(moved), 'empty folder rename')
+            wait_for(lambda: call(db, 'samplefolder')['hits'][0]['path'] == str(moved), 'empty folder rename')
             moved.rmdir()
-            wait_for(lambda: call(db, 'kepeng')['total'] == 0, 'empty folder delete')
+            wait_for(lambda: call(db, 'samplefolder')['total'] == 0, 'empty folder delete')
 
             old_job, first = browse()
             assert first['total'] == 620

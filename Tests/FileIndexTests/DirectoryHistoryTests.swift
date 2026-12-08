@@ -44,7 +44,7 @@ final class DirectoryHistoryTests: XCTestCase {
         let childID = try XCTUnwrap(identities.identity(at: root.path + "/folder/nested/keep.txt"))
         try FileManager.default.moveItem(at: root.appendingPathComponent("folder"), to: root.appendingPathComponent("renamed"))
         try FileManager.default.removeItem(at: root.appendingPathComponent("remove.txt"))
-        try put("新增/kepeng123.txt")
+        try put("新增/samplefolder123.txt")
         // Model the actual fast-reopen failure: no source rename/delete file events.
         let inspected = try tree.refresh(paths: [root.path + "/renamed", root.path + "/新增"], limit: 5000,
             shallowDirectories: [root.path])
