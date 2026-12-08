@@ -444,6 +444,55 @@ final class IncrementalTests: XCTestCase {
         defer { restarted.stop() }
         XCTAssertEqual(try restarted.view().0.path(for: XCTUnwrap(movedID)), root.path + "/renamed/nested.txt")
     }
+    func testInvalidatedSweepDoesNotBlockLaterPreciseCreateAndDeleteEvents() throws {
+        try put("stable.txt"); try put("removed.txt")
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let hooks = ResidentTestHooks(backgroundScanned: {
+            entered.signal(); _ = release.wait(timeout: .now() + 10)
+        }, suppressNativeEvents: true)
+        let resident = try ResidentIndex(store: store, root: root.path, limit: 1000, strict: false,
+            reconcileSeconds: 300, backgroundStartup: true, hooks: hooks)
+        defer { release.signal(); release.signal(); resident.stop() }
+        try waitFor(resident) { $0.fullScans == 1 }
+        let held = try resident.view().0
+        resident.receive([FileEvent(path: root.path, flags: UInt32(kFSEventStreamEventFlagUserDropped))])
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+        // Invalidate the paused candidate, then send a normal later callback.
+        try FileManager.default.removeItem(at: root.appendingPathComponent("removed.txt"))
+        try put("created.txt")
+        resident.receive([FileEvent(path: root.path, flags: UInt32(kFSEventStreamEventFlagKernelDropped)),
+                          FileEvent(path: root.path + "/removed.txt", flags: 0),
+                          FileEvent(path: root.path + "/created.txt", flags: 0)])
+        try waitFor(resident) { $0.incrementalBatches > 0 }
+        let precise = try resident.view().0
+        let expected: Set<String> = [root.path + "/stable.txt", root.path + "/created.txt"]
+        XCTAssertEqual(Set((0..<precise.count).map { precise.path(at: $0) }), expected)
+        XCTAssertEqual(resident.status().fullScans, 1, "the paused scan has not completed")
+        XCTAssertEqual(resident.status().durableEventID, 0, "precise updates cannot acknowledge unknown history")
+        XCTAssertEqual(resident.status().reconciling, true)
+        XCTAssertTrue((0..<held.count).contains { held.path(at: $0) == root.path + "/removed.txt" })
+        do {
+            let db = try ManifestDatabase(path: store.directory.appendingPathComponent("manifest.sqlite").path, writable: false)
+            XCTAssertEqual(try db.recoveryHeader()?.eventID, 0)
+        }
+        // A separate later callback must also remain live while full repair is pending.
+        try FileManager.default.removeItem(at: root.appendingPathComponent("created.txt"))
+        try put("later.txt")
+        resident.receive([FileEvent(path: root.path + "/created.txt", flags: 0),
+                          FileEvent(path: root.path + "/later.txt", flags: 0)])
+        try waitFor(resident) { $0.incrementalBatches >= 2 }
+        let later = try resident.view().0
+        let finalExpected: Set<String> = [root.path + "/stable.txt", root.path + "/later.txt"]
+        XCTAssertEqual(Set((0..<later.count).map { later.path(at: $0) }), finalExpected)
+        XCTAssertEqual(resident.status().durableEventID, 0)
+        release.signal()
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success, "invalidated candidate still requires a new repair")
+        release.signal()
+        try waitFor(resident) { $0.fullScans == 2 && $0.reconciling == false }
+        let final = try resident.view().0
+        XCTAssertEqual(Set((0..<final.count).map { final.path(at: $0) }), finalExpected)
+    }
+
     func testDroppedEventsDuringBackgroundSweepDiscardStaleCandidate() throws {
         try put("stable.txt")
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)

@@ -2,7 +2,7 @@
 
 Native macOS filename search with a persistent local index and an independent background indexer.
 
-Current source preview: **0.2.62 / build 64**. Requires macOS 14 or later. The preview has been tested on Apple Silicon. This repository contains source, build scripts and regression tests; application binaries and indexes are not committed.
+Current source preview: **0.2.64 / build 66**. Requires macOS 14 or later. The preview has been tested on Apple Silicon. This repository contains source, build scripts and regression tests; application binaries and indexes are not committed.
 
 ## Upgrading from the 0.2.41 release
 
@@ -13,6 +13,18 @@ Current source preview: **0.2.62 / build 64**. Requires macOS 14 or later. The p
 3. Replace the old app with the new version, open it, follow the access instructions, and let it build a new index.
 
 This is the upgrade procedure for the public 0.2.41 release. The reader retains support for several older internal formats, but that is not a guarantee of seamless migration from every preview. Index formats did not change between 0.2.59 and 0.2.61, so users already on those previews do not need to rebuild solely for this update. Ad hoc signing can cause the access setup reminder to appear again after an upgrade, even when an existing index can be restored.
+
+## 0.2.64 update
+
+Precise file changes can now update search results while a background full reconciliation is invalidated and waiting to retry. Known changes in the same callback as a dropped-event notification are retained within the existing bounded inbox. Unknown history still requires a complete repair; intermediate updates keep a non-resumable recovery cursor so they cannot hide missed events after a restart. This fixes a path where a deleted file could remain searchable until the full repair completed.
+
+The saved-index format is unchanged. Keep your existing `AnyFileIndex`.
+
+## 0.2.63 update
+
+The search app checks index status every 250 ms instead of every second. Automatic result refresh uses the latest query cost: fast unsorted searches have a 100 ms minimum cooldown, sorted searches a 250 ms minimum, and expensive queries back off up to two seconds. Failed refreshes retain a two-second cooldown. Existing results remain visible while replacements load, and the timing shown for a user's explicit search remains fixed. These scheduling intervals are not an end-to-end filesystem-to-screen latency guarantee.
+
+The saved-index format is unchanged. Keep your existing `AnyFileIndex`.
 
 ## 0.2.62 update
 

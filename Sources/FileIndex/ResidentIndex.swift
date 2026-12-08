@@ -634,7 +634,7 @@ public final class ResidentIndex {
             // FSEvents.h defines HistoryDone as a replay sentinel, but does not
             // promise its ID is a durable applied-event boundary. Only actual
             // event callbacks advance cursors; the sentinel releases the waiter.
-            if !incomingFull && !event.historyDone {
+            if !event.historyDone && !event.requiresFullScan {
                 // A coalesced Data-volume ancestor event covers firmlink children
                 // outside its physical prefix. Repair their logical paths as well.
                 let scopes = root == "/" && event.volumeKey != nil ?
@@ -659,9 +659,11 @@ public final class ResidentIndex {
                 if let scopes = compactEventPaths(Set(incoming.keys).union(incomingShallow), root: root) {
                     incoming = Dictionary(uniqueKeysWithValues: scopes.map { ($0, UInt32(0)) })
                     incomingShallow.removeAll(keepingCapacity: true)
-                } else { incomingFull = true }
+                } else {
+                    incomingFull = true
+                    incoming.removeAll(keepingCapacity: true); incomingShallow.removeAll(keepingCapacity: true)
+                }
             }
-            if incomingFull { incoming.removeAll(keepingCapacity: true); incomingShallow.removeAll(keepingCapacity: true) }
         }
         guard !drainQueued else { ingressLock.unlock(); return }
         drainQueued = true
@@ -686,7 +688,9 @@ public final class ResidentIndex {
                     full = true
                     if reconciliationID != nil { reconciliationInvalidated = true }
                 } else {
-                    if !full { dirty.insert(path) }
+                    // Keep precise work even while an unknown-history repair is
+                    // pending. Its publication must retain a non-resumable cursor.
+                    dirty.insert(path)
                     if reconciliationID != nil && !reconciliationInvalidated {
                         reconciliationPaths.insert(path)
                         if reconciliationPaths.count > 4096 {
@@ -698,12 +702,11 @@ public final class ResidentIndex {
             }
             if dirty.count > 4096 {
                 if let scopes = compactEventPaths(dirty, root: root) { dirty = scopes }
-                else { full = true }
+                else { full = true; dirty.removeAll() }
             }
-            if full { dirty.removeAll() }
         }
         for rawPath in shallow {
-            if let path = tree.normalizedEventPath(rawPath), !full {
+            if let path = tree.normalizedEventPath(rawPath) {
                 shallowDirty.insert(path)
                 // Startup handles these before starting background reconciliation.
                 // If injected during a sweep, invalidate it rather than publish an
@@ -714,9 +717,9 @@ public final class ResidentIndex {
         if dirty.count + shallowDirty.count > 4096 {
             if let scopes = compactEventPaths(dirty.union(shallowDirty), root: root) {
                 dirty = scopes; shallowDirty.removeAll()
-            } else { full = true }
+            } else { full = true; dirty.removeAll(); shallowDirty.removeAll() }
         }
-        if full { recoveryValidated = false; dirty.removeAll(); shallowDirty.removeAll() }
+        if full { recoveryValidated = false }
         // Ignored own-storage events must not cause a checkpoint-write/event feedback loop.
         if scheduleWork && (full || !dirty.isEmpty || !shallowDirty.isEmpty) { schedule() }
     }
@@ -929,12 +932,13 @@ public final class ResidentIndex {
     private func flush() {
         guard !stopped, let writer, var replacement = tree else { return }
         scheduled = false
-        // A dropped event during a sweep invalidates its candidate. Its completion will
-        // start the repair; never restart the stream or overlap full scans here.
-        if full && reconciliationID != nil { return }
+        // A dropped event invalidates the scan candidate, not later precise
+        // updates. Publish those while the scan runs, without acknowledging lost
+        // history or starting a second scan. The existing scan still gets retried.
+        if full && reconciliationID != nil && dirty.isEmpty && shallowDirty.isEmpty { return }
         // An inaccessible directory is normal during best-effort indexing. Readable
         // changes must not turn every event into another complete disk scan.
-        let needsFull = full
+        let needsFull = full && reconciliationID == nil
         // Never split a required repair, an active scan replay or mixed work.
         // Each turn yields back to status/search and newly arriving events.
         var paths = dirty
@@ -946,8 +950,8 @@ public final class ResidentIndex {
                 verifiedDeletionPaths = dirty.subtracting(batch)
             } else { verifiedDeletionPaths = nil }
         } else { verifiedDeletionPaths = nil }
-        dirty.subtract(paths); shallowDirty.removeAll(); full = false
-        if needsFull { dirty.removeAll() }
+        dirty.subtract(paths); shallowDirty.removeAll()
+        if needsFull { full = false; dirty.removeAll() }
         let hasRemaining = !dirty.isEmpty
         updateInfo { $0.state = "updating" }
         do {

@@ -67,6 +67,39 @@ private final class BrowserService {
 }
 
 final class ResultBrowserTests: XCTestCase {
+    func testLiveRefreshCooldownTracksActualRefreshCostWhileUserTimingStaysFixed() throws {
+        let service = BrowserService([.init(count: 4, elapsedMs: 12),
+            .init(count: 5, elapsedMs: 500), .init(count: 6, elapsedMs: 8)])
+        let browser = ResultBrowser(call: service.call)
+        defer { browser.invalidate() }
+        browser.begin(directory: directory, query: "file", sort: nil, ascending: true, selection: nil)
+        try waitFor { browser.hasResult }
+        XCTAssertEqual(browser.liveRefreshDelay, 0.1)
+        XCTAssertEqual(browser.searchElapsedMs, 12)
+        browser.begin(directory: directory, query: "file", sort: nil, ascending: true, selection: nil, preservingResults: true)
+        try waitFor { browser.total == 5 && !browser.isBuilding }
+        XCTAssertEqual(browser.liveRefreshDelay, 1)
+        XCTAssertEqual(browser.searchElapsedMs, 12)
+        browser.begin(directory: directory, query: "file", sort: nil, ascending: true, selection: nil, preservingResults: true)
+        try waitFor { browser.total == 6 && !browser.isBuilding }
+        XCTAssertEqual(browser.liveRefreshDelay, 0.1)
+        XCTAssertEqual(browser.searchElapsedMs, 12)
+    }
+
+    func testLiveRefreshCooldownForSlowAndFastExplicitSorts() throws {
+        let service = BrowserService([.init(count: 4, elapsedMs: 3000), .init(count: 5, elapsedMs: 5)])
+        let browser = ResultBrowser(call: service.call)
+        defer { browser.invalidate() }
+        browser.begin(directory: directory, query: "file", sort: .name, ascending: true, selection: nil)
+        try waitFor { browser.hasResult }
+        XCTAssertEqual(browser.liveRefreshDelay, 2)
+        browser.begin(directory: directory, query: "file", sort: .name, ascending: true,
+            selection: nil, preservingResults: true)
+        try waitFor { browser.total == 5 && !browser.isBuilding }
+        XCTAssertEqual(browser.liveRefreshDelay, 0.25)
+        XCTAssertEqual(browser.searchElapsedMs, 3000)
+    }
+
     func testQuittingClientDrainsCancellationBeforeDisconnectingFromAgent() throws {
         let service = BrowserService([.init(count: 800)])
         let browser = ResultBrowser(call: service.call)
@@ -264,7 +297,7 @@ final class ResultBrowserTests: XCTestCase {
     }
 
     func testFailedRefreshKeepsLastSuccessfulResult() throws {
-        let service = BrowserService([.init(count: 2), .init(error: "temporary error")])
+        let service = BrowserService([.init(count: 2), .init(error: "temporary error"), .init(count: 3, elapsedMs: 5)])
         let browser = ResultBrowser(call: service.call)
         defer { browser.invalidate() }
         start(browser); try waitFor { browser.hasResult }
@@ -274,6 +307,9 @@ final class ResultBrowserTests: XCTestCase {
         try waitFor { error != nil }
         XCTAssertFalse(reset); XCTAssertFalse(browser.isBuilding); XCTAssertTrue(browser.hasResult)
         XCTAssertEqual(browser.total, 2); XCTAssertEqual(browser.hit(at: 1)?.path, "/fixture/file-v1-1")
+        XCTAssertEqual(browser.liveRefreshDelay, 2, "errors must not cause a fast retry loop")
+        start(browser, preserve: true); try waitFor { browser.total == 3 && !browser.isBuilding }
+        XCTAssertEqual(browser.liveRefreshDelay, 0.25, "successful recovery restores fast refresh")
     }
 
     func testChangedQueryCancelsRefreshAndCannotPublishItsLateCompletion() throws {

@@ -57,6 +57,15 @@ final class ResultBrowser {
         status.manifest?.token != snapshotToken || status.identitySession != identitySession || needsRefresh ||
             status.storageRevision != displayed?.response?.status?.storageRevision
     }
+    /// Use the latest engine work, not the fixed timing shown for the user's
+    /// explicit query. Continuous updates get a bounded, cost-based cooldown.
+    var liveRefreshDelay: TimeInterval {
+        guard !lastAttemptFailed, let displayed, let elapsed = displayed.response?.elapsedMs,
+              elapsed.isFinite, elapsed >= 0 else { return 2 }
+        let minimum = displayed.sort == nil ? 0.1 : 0.25
+        return max(minimum, min(2, elapsed / 1000 * 2))
+    }
+    private var lastAttemptFailed = false
     private(set) var lastAttemptFinished = Date.distantPast
     var onReset: (() -> Void)?
     var onPage: ((Range<Int>) -> Void)?
@@ -82,6 +91,7 @@ final class ResultBrowser {
     func invalidate() {
         let old = displayed, building = pending, previous = predecessor
         displayed = nil; pending = nil; predecessor = nil; visible = 0..<24
+        lastAttemptFailed = false
         cancel(old); cancel(building); cancel(previous)
         onReset?()
     }
@@ -214,7 +224,7 @@ final class ResultBrowser {
         }
         let old = displayed
         if buffer.searchElapsedMs == nil { buffer.searchElapsedMs = response.elapsedMs }
-        displayed = buffer; pending = nil; lastAttemptFinished = Date()
+        displayed = buffer; pending = nil; lastAttemptFinished = Date(); lastAttemptFailed = false
         cancel(old)
         onReset?(); onReady?(response)
     }
@@ -290,7 +300,7 @@ final class ResultBrowser {
         guard active(buffer) else { return }
         if buffer === pending { pending = nil; cancel(buffer) }
         else { buffer.wanted.removeAll(); buffer.expired = true }
-        lastAttemptFinished = Date()
+        lastAttemptFinished = Date(); lastAttemptFailed = true
         // A failed replacement never destroys the last successfully displayed result.
         onError?(message)
     }

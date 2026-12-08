@@ -95,7 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSe
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         window.makeFirstResponder(search)
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.pollStatus() }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.pollStatus() }
         // Migrate the old directory-only default to whole-disk search once.
         let root = options.root ?? (options.restore ? UserDefaults.standard.string(forKey: "searchScopeV2") : nil) ?? "/"
         if pendingBackgroundStop {
@@ -409,9 +409,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSe
                     ready = current.manifest != nil; updateStatus(current)
                     if !ready && wasReady { browser.invalidate(); updateActions() }
                     let changed = browser.needsRefresh(for: current)
-                    // Continuous filesystem activity must not trigger back-to-back global sorts.
+                    // Fast queries should reflect changes promptly; expensive work
+                    // still backs off while retaining the displayed generation.
                     let canRefresh = !browser.isBuilding && !browser.isLoadingPage && !searchPending &&
-                        Date().timeIntervalSince(browser.lastAttemptFinished) >= 2
+                        Date().timeIntervalSince(browser.lastAttemptFinished) >= browser.liveRefreshDelay
                     if ready && ((!wasReady && !browser.isBuilding && !searchPending) || (changed && canRefresh)) {
                         pendingSelection = selectedHit?.identity
                         pendingSelectionIsAnchor = pendingSelection == nil
