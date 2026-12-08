@@ -32,7 +32,7 @@ final class StreamedSegmentTests: XCTestCase {
             let decoded = try Segment.decodeView(mapping.bytes, manifest: manifest)
             XCTAssertEqual(decoded.parents, packed.parents)
             XCTAssertEqual(decoded.search.archiveColumns(), packed.search.archiveColumns())
-            XCTAssertEqual((0..<count + (count == 0 ? 0 : names.count)).map { decoded.metadata(at: $0) }, packed.metadata)
+            XCTAssertEqual((0..<count + (count == 0 ? 0 : names.count)).map { decoded.metadata(at: $0) }, packed.metadata.materialized)
         }
     }
     func testMissingOrNondirectoryParentFailsWithoutLeavingStage() throws {

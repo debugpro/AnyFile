@@ -1,0 +1,183 @@
+import Foundation
+import Darwin
+
+// Shared by the CLI and the native app; the existing v1 wire format accepts optional metadata.
+public struct LiveRequest: Codable {
+    public var version = 1
+    public var operation: String
+    public init(operation: String) { self.operation = operation }
+    public var query: String? = nil
+    public var top = 100
+    public var kind: UInt8? = nil
+    public var workers = ProcessInfo.processInfo.activeProcessorCount
+    public var chunkSize = 65_536
+    public var strict = false
+    public var client: UUID?
+    public var resultID: UUID?
+    public var offset: Int?
+    public var pageSize: Int?
+    public var sort: String?
+    public var ascending: Bool?
+    public var selection: StableEntryID?
+}
+public struct LiveHit: Codable {
+    public let rank: UInt32
+    public let path: String
+    public let identity: StableEntryID?
+    public let parentIdentity: StableEntryID?
+    public let size: UInt64?
+    public let modificationSeconds: Int64?
+    public let isDirectory: Bool?
+
+    public init(rank: UInt32,
+        path: String,
+        identity: StableEntryID?,
+        parentIdentity: StableEntryID?,
+        size: UInt64?,
+        modificationSeconds: Int64?,
+        isDirectory: Bool?) {
+        self.rank = rank
+        self.path = path
+        self.identity = identity
+        self.parentIdentity = parentIdentity
+        self.size = size
+        self.modificationSeconds = modificationSeconds
+        self.isDirectory = isDirectory
+    }
+}
+public struct LiveServiceIdentity: Codable {
+    public let pid: Int32
+    public let mode: String
+    public let root: String
+    public let generation: UUID
+    public let build: String
+    public init(mode: String, root: String, generation: UUID, build: String) {
+        pid = getpid(); self.mode = mode; self.root = root; self.generation = generation; self.build = build
+    }
+}
+public struct LiveResponse: Codable {
+    public var version = 1
+    public var error: String?
+    public var status: ResidentStatus?
+    public var total: Int?
+    public var hits: [LiveHit]?
+    public var metrics: SearchMetrics?
+    public var resultID: UUID?
+    public var resultState: String?
+    public var offset: Int?
+    public var elapsedMs: Double?
+    public var selectedRow: Int?
+    public var service: LiveServiceIdentity?
+
+    public init(version: Int = 1,
+        error: String? = nil,
+        status: ResidentStatus? = nil,
+        total: Int? = nil,
+        hits: [LiveHit]? = nil,
+        metrics: SearchMetrics? = nil,
+        resultID: UUID? = nil,
+        resultState: String? = nil,
+        offset: Int? = nil,
+        elapsedMs: Double? = nil,
+        selectedRow: Int? = nil,
+        service: LiveServiceIdentity? = nil) {
+        self.version = version
+        self.error = error
+        self.status = status
+        self.total = total
+        self.hits = hits
+        self.metrics = metrics
+        self.resultID = resultID
+        self.resultState = resultState
+        self.offset = offset
+        self.elapsedMs = elapsedMs
+        self.selectedRow = selectedRow
+        self.service = service
+    }
+}
+
+package func socketPath(_ directory: URL) throws -> String {
+    guard let pointer = realpath(directory.path, nil) else { throw socketError("Resolve index directory (start serve first)") }
+    defer { free(pointer) }
+    let path = String(cString: pointer) + "/service.sock"
+    guard path.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) else {
+        throw SearchError.invalidRequest("Index path too long for a Unix socket; use a shorter --db directory")
+    }
+    return path
+}
+package func address(_ path: String) -> sockaddr_un {
+    var address = sockaddr_un(); address.sun_family = sa_family_t(AF_UNIX); address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    withUnsafeMutableBytes(of: &address.sun_path) { target in
+        path.utf8CString.withUnsafeBytes { target.copyBytes(from: $0) }
+    }
+    return address
+}
+package func configure(_ fd: Int32) {
+    var enabled: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
+    var timeout = timeval(tv_sec: 5, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+}
+package func peerIsOwner(_ fd: Int32) -> Bool {
+    var uid: uid_t = 0, gid: gid_t = 0
+    return getpeereid(fd, &uid, &gid) == 0 && uid == geteuid()
+}
+package func socketError(_ operation: String) -> Error {
+    SearchError.invalidRequest("\(operation): \(String(cString: strerror(errno)))")
+}
+package func readExactly(_ fd: Int32, count: Int) throws -> Data {
+    var result = Data(count: count)
+    try result.withUnsafeMutableBytes { buffer in
+        var offset = 0
+        while offset < count {
+            let amount = read(fd, buffer.baseAddress!.advanced(by: offset), count - offset)
+            if amount < 0 && errno == EINTR { continue }
+            guard amount > 0 else { throw SearchError.invalidRequest("IPC connection ended or timed out") }
+            offset += amount
+        }
+    }
+    return result
+}
+package func readFrame(_ fd: Int32, maximum: Int) throws -> Data {
+    let header = try readExactly(fd, count: 4)
+    let size = Int(header.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)) })
+    guard size > 0, size <= maximum else { throw SearchError.invalidRequest("IPC frame exceeds size limit") }
+    return try readExactly(fd, count: size)
+}
+package func writeFrame(_ fd: Int32, _ data: Data) throws {
+    guard data.count <= 16 * 1024 * 1024 else { throw SearchError.invalidRequest("IPC response too large; reduce --top") }
+    var size = UInt32(data.count).bigEndian
+    var frame = withUnsafeBytes(of: &size) { Data($0) }; frame.append(data)
+    try frame.withUnsafeBytes { buffer in
+        var offset = 0
+        while offset < buffer.count {
+            let amount = write(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
+            if amount < 0 && errno == EINTR { continue }
+            guard amount > 0 else { throw socketError("Write IPC frame") }
+            offset += amount
+        }
+    }
+}
+public func callResident(_ request: LiveRequest, directory: URL) throws -> LiveResponse {
+    let path = try socketPath(directory)
+    var info = stat()
+    guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == geteuid() else {
+        throw SearchError.invalidRequest("No resident socket for this user; run serve with the same --db first")
+    }
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw socketError("Create client socket") }
+    defer { close(fd) }; configure(fd)
+    var target = address(path)
+    let result = withUnsafePointer(to: &target) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+    }
+    guard result == 0 else { throw socketError("Connect to resident service (start serve first)") }
+    guard peerIsOwner(fd) else { throw SearchError.invalidRequest("Resident peer belongs to a different user") }
+    let requestData = try JSONEncoder().encode(request)
+    guard requestData.count <= 65_536 else { throw SearchError.invalidRequest("Query is too large for IPC") }
+    try writeFrame(fd, requestData)
+    let response = try JSONDecoder().decode(LiveResponse.self, from: readFrame(fd, maximum: 16 * 1024 * 1024))
+    guard response.version == 1 else { throw SearchError.invalidRequest("Unsupported IPC protocol") }
+    return response
+}

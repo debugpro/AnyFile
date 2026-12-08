@@ -1,12 +1,7 @@
 import Foundation
 import SearchCore
 
-public struct MemoryUpdateReport: Codable {
-    public let pages: Int
-    public let reusedPages: Int
-    public let rebuiltRows: Int
-    public let rebuiltSearchRows: Int
-}
+
 
 final class FilePage {
     let paths: PagePaths
@@ -110,79 +105,192 @@ final class FilePage {
             }
         }
     }
-    private struct EditedRow {
-        let entry: TreeEntry
-        let origin: Int?
+    private enum EditTag { static let bit: UInt32 = 1 << 31 }
+    /// Snapshot unknown accessors once, preserving the original boundary API.
+    /// Production immutable batches borrow their existing paths and records.
+    private struct FrozenPageChanges: DeltaBatch {
+        let paths: [String]
+        let values: [TreeEntry?]
+        var startIndex: Int { 0 }; var endIndex: Int { paths.count }
+        subscript(index: Int) -> DeltaChange { DeltaChange(relativePath: paths[index], entry: values[index]) }
+        func fullPath(at index: Int, root: String) -> String { paths[index] }
+        func entry(at index: Int) -> TreeEntry? { values[index] }
+    }
+    private struct EditSource<Changes: DeltaBatch> {
+        let old: FilePage?
+        let changes: Changes
+        let indices: [Int]
+        // At most the old page's row count can have an exact original row.
+        let origins: [Int: Int]
+        let root: String
+        func origin(_ coordinate: UInt32) -> Int? {
+            coordinate & EditTag.bit == 0 ? Int(coordinate) : origins[Int(coordinate & ~EditTag.bit)]
+        }
+        func entry(_ coordinate: UInt32) -> TreeEntry {
+            coordinate & EditTag.bit == 0 ? old!.entries[Int(coordinate)] : changes.entry(at: indices[Int(coordinate & ~EditTag.bit)])!
+        }
+        func kind(_ coordinate: UInt32) -> UInt8 {
+            coordinate & EditTag.bit == 0 ? old!.search.kind(at: Int(coordinate)) : entry(coordinate).kind
+        }
+        func path(_ coordinate: UInt32) -> String {
+            coordinate & EditTag.bit == 0 ? old!.paths[Int(coordinate)] : changes.fullPath(at: indices[Int(coordinate & ~EditTag.bit)], root: root)
+        }
+    }
+    private struct EditedPaths<Changes: DeltaBatch>: RandomAccessCollection {
+        typealias Index = Int
+        let source: EditSource<Changes>
+        let rows: ArraySlice<UInt32>
+        var startIndex: Int { 0 }; var endIndex: Int { rows.count }
+        subscript(index: Int) -> String { source.path(rows[rows.startIndex + index]) }
     }
 
-    /// Dictionary construction already identifies every unchanged source row.
-    /// Carry that proof through sorting and balanced splitting instead of
-    /// comparing each resulting path with the source a second time. The local
-    /// dictionary owns its original keys, including their exact Unicode bytes.
-    static func rebuilding(_ old: FilePage?, changes: some DeltaBatch,
-                           indices: [Int], root: String) throws -> [FilePage] {
-        var rows: [String: EditedRow] = old.map { page in
-            Dictionary(uniqueKeysWithValues: page.paths.indices.lazy.map { row in
-                (page.paths[row], EditedRow(entry: page.entries[row], origin: row))
-            })
-        } ?? [:]
-        for index in indices {
-            let path = changes.fullPath(at: index, root: root)
-            if let entry = changes.entry(at: index) {
-                rows[path] = EditedRow(entry: entry, origin: rows[path]?.origin)
-            } else if rows.removeValue(forKey: path) == nil {
-                throw invalidIndex("page delta deletes missing path")
+    /// The output group can be much larger than one page. Retain only edit
+    /// ordinals and output coordinates, never one full path/record per edit.
+    /// Optional shared records avoid a second owned-record copy of all pages.
+    static func rebuilding<Changes: DeltaBatch>(_ old: FilePage?, changes: Changes,
+                           indices: [Int], root: String, shared: EntryTable? = nil) throws -> [FilePage] {
+        guard indices.count < Int(EditTag.bit) else { throw invalidIndex("too many page edits") }
+        let immutable = changes is [DeltaChange] || changes is ReferencedDeltaBatch ||
+            changes is CoordinateDeltaBatch || changes is ReconciliationDeltaBatch || changes is FrozenPageChanges
+        if !immutable {
+            var paths: [String] = [], records: [TreeEntry?] = []
+            paths.reserveCapacity(indices.count); records.reserveCapacity(indices.count)
+            for index in indices {
+                paths.append(changes.fullPath(at: index, root: root)); records.append(changes.entry(at: index))
             }
+            let frozen = FrozenPageChanges(paths: paths, values: records)
+            return try rebuilding(old, changes: frozen, indices: Array(frozen.indices), root: root, shared: shared)
         }
-        let paths = rows.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
-        let pieces = max(1, (paths.count + PagedFileIndexSnapshot.pageSize - 1) / PagedFileIndexSnapshot.pageSize)
-        let length = max(1, (paths.count + pieces - 1) / pieces)
+        var unique = Set<String>()
+        var packed = indices.count >= 4096 ? try CanonicalPathUniqueness(expectedCount: indices.count) : nil
+        var ordered = true, duplicate = false, priorPath: String?
+        for (ordinal, index) in indices.enumerated() {
+            let path = changes.fullPath(at: index, root: root)
+            if let priorPath, !recoveryPathPrecedes(priorPath, path) { ordered = false }
+            priorPath = path
+            let inserted: Bool
+            if let packed { inserted = try packed.insert(path, ordinal: ordinal) { changes.fullPath(at: indices[$0], root: root) } }
+            else { inserted = unique.insert(path).inserted }
+            if !inserted { duplicate = true; break }
+        }
+        packed = nil; unique.removeAll(keepingCapacity: false); priorPath = nil
+        if duplicate { return try rebuildingCanonicalAliases(old, changes: changes, indices: indices, root: root) }
+        var order = indices
+        if !ordered { order.sort { recoveryPathPrecedes(changes.fullPath(at: $0, root: root), changes.fullPath(at: $1, root: root)) } }
+        var origins: [Int: Int] = [:]
+        origins.reserveCapacity(min(order.count, old?.paths.count ?? 0))
+        var rows: [UInt32] = [], cursor = 0, scratch = BasePathComparisonScratch()
+        rows.reserveCapacity((old?.paths.count ?? 0) + order.count)
+        for position in order.indices {
+            let index = order[position]
+            var path = changes.fullPath(at: index, root: root)
+            var canonicalAlias = false
+            try path.withUTF8 { bytes in
+                var comparison = -1
+                while let old, cursor < old.paths.count {
+                    comparison = old.paths.compare(at: cursor, utf8: bytes, scratch: &scratch)
+                    if comparison >= 0 { break }
+                    rows.append(UInt32(cursor)); cursor += 1
+                }
+                if let old, cursor < old.paths.count, comparison == 0 {
+                    origins[position] = cursor; cursor += 1
+                } else {
+                    if let old, bytes.contains(where: { $0 >= 128 }) { canonicalAlias = try hasCanonicalAlias(old, path: bytes) }
+                    if !canonicalAlias && changes.entry(at: index) == nil { throw invalidIndex("page change deletes missing path") }
+                }
+                if changes.entry(at: index) != nil { rows.append(EditTag.bit | UInt32(position)) }
+            }
+            if canonicalAlias { return try rebuildingCanonicalAliases(old, changes: changes, indices: indices, root: root) }
+        }
+        if let old { while cursor < old.paths.count { rows.append(UInt32(cursor)); cursor += 1 } }
+        let source = EditSource(old: old, changes: changes, indices: order, origins: origins, root: root)
+        let pieces = max(1, (rows.count + PagedFileIndexSnapshot.pageSize - 1) / PagedFileIndexSnapshot.pageSize)
+        let length = max(1, (rows.count + pieces - 1) / pieces)
         var pages: [FilePage] = []
-        for start in stride(from: 0, to: paths.count, by: length) {
-            let slice = Array(paths[start..<min(paths.count, start + length)])
-            let values = slice.map { rows[$0]! }
-            pages.append(try FilePage(paths: slice, rows: values, borrowing: old))
+        for start in stride(from: 0, to: rows.count, by: length) {
+            pages.append(try autoreleasepool {
+                try FilePage(source: source, rows: rows[start..<min(rows.count, start + length)], shared: shared)
+            })
         }
         return pages
     }
 
-    /// Only rebuilding() constructs this proof; a path supplied by an external
-    /// caller can never choose an origin without the dictionary's original key.
-    private init(paths: [String], rows: [EditedRow], borrowing old: FilePage?) throws {
-        precondition(paths.count == rows.count && paths.count <= PagedFileIndexSnapshot.pageSize)
-        entries = PageEntries(rows.map(\.entry))
-        if let old, rows.count == old.paths.count,
-           rows.enumerated().allSatisfy({ $0.element.origin == $0.offset && $0.element.entry.kind == old.search.kind(at: $0.offset) }) {
-            search = old.search; self.paths = old.paths; return
+    private static func hasCanonicalAlias(_ old: FilePage, path: UnsafeBufferPointer<UInt8>) throws -> Bool {
+        guard let slash = path.lastIndex(of: 47) else { return false }
+        let name = String(decoding: path[(slash + 1)...], as: UTF8.self)
+        let parent = String(decoding: path[..<slash], as: UTF8.self)
+        let candidates = try CompactSearchEngine(configuration: .init(workers: 1)).search(
+            SearchRequest(literal: name, topK: 0), snapshot: old.search).makeCursor()
+        while true {
+            let batch = candidates.next(limit: 4096)
+            if batch.isEmpty { return false }
+            for id in batch {
+                let row = Int(id - 1)
+                if old.search.name(at: row) == name && old.paths.parent(at: row) == parent { return true }
+            }
         }
-        let sources = old.map { [$0] } ?? []
-        let insertedCount = rows.reduce(0) { $0 + ($1.origin == nil ? 1 : 0) }
+    }
+
+    /// Compatibility for sequential duplicate edits and canonical spelling
+    /// aliases. Ordinary byte-exact edits use the compact ordered merge above.
+    private static func rebuildingCanonicalAliases(_ old: FilePage?, changes: some DeltaBatch,
+                                                   indices: [Int], root: String) throws -> [FilePage] {
+        var values = old.map { Dictionary(uniqueKeysWithValues: zip($0.paths, $0.entries)) } ?? [:]
+        for index in indices {
+            let path = changes.fullPath(at: index, root: root)
+            if let entry = changes.entry(at: index) { values[path] = entry }
+            else if values.removeValue(forKey: path) == nil { throw invalidIndex("page change deletes missing path") }
+        }
+        let paths = values.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+        let pieces = max(1, (paths.count + PagedFileIndexSnapshot.pageSize - 1) / PagedFileIndexSnapshot.pageSize)
+        let length = max(1, (paths.count + pieces - 1) / pieces)
+        return try stride(from: 0, to: paths.count, by: length).map { start in
+            let slice = Array(paths[start..<min(paths.count, start + length)])
+            return try FilePage(paths: slice, entries: slice.map { values[$0]! }, borrowing: old.map { [$0] } ?? [])
+        }
+    }
+
+    private init<Changes: DeltaBatch>(source: EditSource<Changes>, rows: ArraySlice<UInt32>, shared: EntryTable?) throws {
+        precondition(rows.count <= PagedFileIndexSnapshot.pageSize)
+        if let old = source.old, rows.count == old.paths.count,
+           rows.enumerated().allSatisfy({ source.origin($0.element) == $0.offset && source.kind($0.element) == old.search.kind(at: $0.offset) }) {
+            if let shared { entries = try PageEntries(paths: old.paths, table: shared) }
+            else { entries = PageEntries(rows.map { source.entry($0) }) }
+            search = old.search; paths = old.paths; return
+        }
+        let sources = source.old.map { [$0] } ?? []
+        let insertedCount = rows.reduce(0) { $0 + (source.origin($1) == nil ? 1 : 0) }
         var builder = SnapshotBuilder(reserving: insertedCount)
         var addresses: [UInt32] = [], insertedPaths: [String] = []
         addresses.reserveCapacity(rows.count); insertedPaths.reserveCapacity(insertedCount)
-        for row in rows.indices {
-            if let origin = rows[row].origin {
-                precondition(old != nil && origin < old!.paths.count)
+        for coordinate in rows {
+            if let origin = source.origin(coordinate) {
+                precondition(source.old != nil && origin < source.old!.paths.count)
                 addresses.append(UInt32(origin))
             } else {
-                var path = paths[row]
-                try path.withUTF8 { bytes in
-                    guard let slash = bytes.lastIndex(of: 47) else { throw invalidIndex("query page path without parent") }
-                    try builder.append(name: String(decoding: bytes[(slash + 1)...], as: UTF8.self), kind: rows[row].entry.kind)
+                var path = source.path(coordinate)
+                let name = path.withUTF8 { bytes -> String in
+                    guard let slash = bytes.lastIndex(of: 47) else { preconditionFailure("page path without a parent") }
+                    return String(decoding: bytes[(slash + 1)...], as: UTF8.self)
                 }
+                try builder.append(name: name, kind: source.kind(coordinate))
                 addresses.append(UInt32(sources.count) << 16 | UInt32(insertedPaths.count))
-                insertedPaths.append(paths[row])
+                insertedPaths.append(path)
             }
         }
-        let inserted = builder.finish()
-        if insertedCount == paths.count {
-            search = inserted; self.paths = PagePaths(paths, names: search)
+        let inserted = builder.finish(), selectedPaths = EditedPaths(source: source, rows: rows)
+        let builtSearch: IndexSnapshot, builtPaths: PagePaths
+        if insertedCount == rows.count {
+            builtSearch = inserted; builtPaths = PagePaths(Array(selectedPaths), names: builtSearch)
         } else {
-            search = try IndexSnapshot.composing(sources: sources.map(\.search) + [inserted], addresses: addresses,
-                kinds: rows.map { $0.entry.kind })
-            self.paths = PagePaths(composing: sources.map(\.paths) + [PagePaths(insertedPaths, names: inserted)],
-                addresses: addresses, names: search, fallbackPaths: paths)
+            builtSearch = try IndexSnapshot.composing(sources: sources.map(\.search) + [inserted], addresses: addresses,
+                kinds: rows.map { source.kind($0) })
+            builtPaths = PagePaths(composing: sources.map(\.paths) + [PagePaths(insertedPaths, names: inserted)],
+                addresses: addresses, names: builtSearch, fallbackPaths: Array(selectedPaths))
         }
+        if let shared { entries = try PageEntries(paths: builtPaths, table: shared) }
+        else { entries = PageEntries(rows.map { source.entry($0) }) }
+        search = builtSearch; paths = builtPaths
     }
 
     /// Existing paths retain the compact parent columns; kind changes only copy
@@ -240,7 +348,7 @@ public final class PagedFileIndexSnapshot {
     /// replay preserves the current generation's complete canonical row order.
     /// Matching public tokens alone never authorizes result-coordinate reuse.
     func repacked(preservingRowsOf previous: PagedFileIndexSnapshot) throws -> PagedFileIndexSnapshot {
-        guard manifest.formatVersion == 4, previous.manifest.formatVersion == 4,
+        guard manifest.usesMappedBase, previous.manifest.usesMappedBase,
               manifest.token == previous.manifest.token, count == previous.count,
               recoveryPathEqual(manifest.root, previous.manifest.root),
               let identities, let prior = previous.identities,
@@ -341,13 +449,26 @@ public final class PagedFileIndexSnapshot {
             return page
         }
         var lookup = shared?.makePathLookup()
+        let verified: VerifiedLocalNodes? = shared.flatMap { after in
+            guard let before = identities?.entryTable, recoveryPathEqual(before.root, root),
+                  let value = changes.verifiedLocalNodes(before: before, after: after),
+                  value.count == changes.count, value.matches(before: before, after: after) else { return nil }
+            return value
+        }
+        func updatedLocal(at index: Int, path: String) -> UInt64? {
+            if let verified {
+                let local = verified.after(at: index)
+                return local == 0 ? nil : UInt64(local)
+            }
+            return lookup?.localNode(at: path)
+        }
         // Group change ordinals, not another dense array of complete paths and
         // TreeEntry copies. Materialize boundary strings one page at a time.
         var groups: [Int: [Int]] = [:]
         for index in changes.indices {
             var path = changes.fullPath(at: index, root: root)
             if let shared {
-                let local = lookup?.localNode(at: path)
+                let local = updatedLocal(at: index, path: path)
                 guard observedEqual(local.flatMap { shared.entry(atNode: $0) }, changes.entry(at: index)) else {
                     throw invalidIndex("shared update differs from durable delta")
                 }
@@ -383,7 +504,7 @@ public final class PagedFileIndexSnapshot {
                         return lo
                     }
                     guard lo < old.paths.count, old.paths[lo] == path else { break }
-                    if shared != nil, old.entries.localNode(at: lo).map(UInt64.init) != lookup?.localNode(at: path) {
+                    if shared != nil, old.entries.localNode(at: lo).map(UInt64.init) != updatedLocal(at: index, path: path) {
                         coordinatesChanged = true
                     }
                     replacements.append((lo, entry))
@@ -408,7 +529,7 @@ public final class PagedFileIndexSnapshot {
                     continue
                 }
             }
-            for page in try FilePage.rebuilding(old, changes: changes, indices: updates, root: root) {
+            for page in try FilePage.rebuilding(old, changes: changes, indices: updates, root: root, shared: shared) {
                 result.append(try share(page))
             }
         }
@@ -497,7 +618,7 @@ public final class PagedFileIndexSnapshot {
     public func materialized() throws -> FileIndexSnapshot {
         let packed = try Self.packed(pages: pages, root: manifest.root, token: manifest.token,
                                      startedAt: manifest.startedAt, coverage: manifest.coverage)
-        return FileIndexSnapshot(manifest: manifest, search: packed.search, parents: packed.parents, metadata: packed.metadata)
+        return FileIndexSnapshot(manifest: manifest, search: packed.search, parents: packed.parents, metadata: packed.metadata.materialized)
     }
     /// Pages already have canonical path order and normalized search columns. Compaction
     /// must not sort the working tree or normalize every filename a second time.

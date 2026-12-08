@@ -77,6 +77,16 @@ final class SearchCoreTests: XCTestCase {
         XCTAssertThrowsError(try SearchRequest(literal: "x", topK: -1))
         XCTAssertThrowsError(try builder.append(name: "a\0b"))
     }
+    func testAllMatchIntervalsAndCountOnlyQueriesKeepExactCursorAndTopOrder() throws {
+        for count in [0, 1, 63, 64, 65, 4095, 4096, 4097] {
+            var builder = SnapshotBuilder()
+            for row in 0..<count { try builder.append(name: "aaa-\(row).txt", kind: row % 2 == 0 ? 3 : 4) }
+            let snapshot = builder.finish()
+            for top in [0, 1, 100] { try check(snapshot, query: "", top: top, chunk: 65) }
+            try check(snapshot, query: "", kind: 4, top: 0, chunk: 64)
+            try check(snapshot, query: "aa", top: 0, chunk: 65)
+        }
+    }
     func testSIMDLanesAndRepeatedPrefixes() throws {
         var builder = SnapshotBuilder()
         var state: UInt64 = 123

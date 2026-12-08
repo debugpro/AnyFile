@@ -8,8 +8,49 @@ import SearchCore
 /// Publication hard-links it before rename, so failed transactions can retry.
 final class StagedSegment {
     let url: URL
+    private(set) var isFilesystemCompressed = false
     private var descriptor: Int32
     private(set) var byteCount = 0
+    /// APFS shares the immutable source extents; no second uncompressed payload
+    /// is written before background compression. HFS/unsupported clones fall
+    /// back to keeping the original publication.
+    init(cloning source: URL, directory: URL, expected: stat) throws {
+        url = directory.appendingPathComponent(UUID().uuidString + ".emstage")
+        descriptor = -1
+        var created = false
+        do {
+            let lease = try ReaderLease(directory: directory)
+            try withExtendedLifetime(lease) {
+                let input = open(source.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+                guard input >= 0 else { throw posixError("Open immutable compression source") }
+                defer { close(input) }
+                var info = stat()
+                guard fstat(input, &info) == 0, info.st_dev == expected.st_dev, info.st_ino == expected.st_ino,
+                      info.st_size == expected.st_size, info.st_mode & S_IFMT == S_IFREG,
+                      info.st_uid == geteuid(), info.st_mode & 0o777 == 0o600 else {
+                    throw invalidIndex("compression source changed")
+                }
+                guard fclonefileat(input, AT_FDCWD, url.path, UInt32(CLONE_NOFOLLOW)) == 0 else {
+                    throw posixError("Clone immutable compression source")
+                }
+                created = true
+                descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+                guard descriptor >= 0, flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+                    throw posixError("Lock compression source clone")
+                }
+                var clone = stat()
+                guard fstat(descriptor, &clone) == 0, clone.st_size == info.st_size,
+                      clone.st_mode & S_IFMT == S_IFREG, clone.st_uid == geteuid(),
+                      clone.st_mode & 0o777 == 0o600, clone.st_size > 0,
+                      clone.st_size <= Int.max else { throw invalidIndex("invalid compression clone") }
+                byteCount = Int(clone.st_size)
+            }
+        } catch {
+            if created { unlink(url.path) }
+            if descriptor >= 0 { close(descriptor); descriptor = -1 }
+            throw error
+        }
+    }
     init(directory: URL, write body: (SegmentOutput) throws -> Void) throws {
         (url, descriptor) = try Self.create(directory)
         do {
@@ -53,6 +94,65 @@ final class StagedSegment {
             }
             return (url, fd)
         }
+    }
+    /// Adopt a new private inode only after logical bytes, storage savings and
+    /// durability are proven. Some restricted environments report a successful
+    /// copy while omitting UF_COMPRESSED, leaving a zero-length data fork. Such
+    /// candidates are rejected without changing the original staging file.
+    func tryFilesystemCompression(digestRange: Range<Int>,
+        copy: (URL, URL) throws -> Bool = FilesystemCompression.copy) -> Bool {
+        guard digestRange.count == 32, digestRange.lowerBound >= 0, digestRange.upperBound <= byteCount else { return false }
+        let target = url.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".emstage")
+        defer { unlink(target.path) }
+        var candidate: Int32 = -1
+        defer { if candidate >= 0 { close(candidate) } }
+        do {
+            let lease = try ReaderLease(directory: url.deletingLastPathComponent())
+            return try withExtendedLifetime(lease) {
+                var original = stat(), path = stat()
+                guard fstat(descriptor, &original) == 0, lstat(url.path, &path) == 0,
+                      original.st_ino == path.st_ino, original.st_dev == path.st_dev,
+                      path.st_mode & S_IFMT == S_IFREG, try copy(url, target) else { return false }
+                candidate = open(target.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+                guard candidate >= 0 else { return false }
+                var compressed = stat()
+                guard fstat(candidate, &compressed) == 0, compressed.st_mode & S_IFMT == S_IFREG,
+                      compressed.st_uid == geteuid(), compressed.st_mode & 0o777 == 0o600,
+                      compressed.st_size == byteCount, compressed.st_flags & UInt32(UF_COMPRESSED) != 0,
+                      original.st_blocks > 0, compressed.st_blocks >= 0,
+                      Double(compressed.st_blocks) <= Double(original.st_blocks) * 0.85 else { return false }
+                var expected = [UInt8](repeating: 0, count: 32), embedded = expected
+                try expected.withUnsafeMutableBytes { try MappedBaseIO.read(descriptor, at: digestRange.lowerBound, into: $0) }
+                try embedded.withUnsafeMutableBytes { try MappedBaseIO.read(candidate, at: digestRange.lowerBound, into: $0) }
+                guard embedded == expected else { return false }
+                var hash = SHA256(), buffer = [UInt8](repeating: 0, count: 65_536), offset = 0
+                while offset < byteCount {
+                    let amount = min(buffer.count, byteCount - offset)
+                    try buffer.withUnsafeMutableBytes { bytes in
+                        let part = UnsafeMutableRawBufferPointer(rebasing: bytes[..<amount])
+                        try MappedBaseIO.read(candidate, at: offset, into: part)
+                        let lower = max(offset, digestRange.lowerBound), upper = min(offset + amount, digestRange.upperBound)
+                        if lower < upper { for byte in lower..<upper { part[byte - offset] = 0 } }
+                        hash.update(bufferPointer: UnsafeRawBufferPointer(part))
+                    }
+                    offset += amount
+                }
+                guard hash.finalize().elementsEqual(expected),
+                      fsync(candidate) == 0, fcntl(candidate, F_FULLFSYNC) == 0,
+                      flock(candidate, LOCK_EX | LOCK_NB) == 0 else { return false }
+                // Opening/synchronizing a compressed inode must not silently
+                // expand it. Match the final path to the verified descriptor.
+                var final = stat(), source = stat()
+                guard fstat(candidate, &final) == 0, final.st_flags & UInt32(UF_COMPRESSED) != 0,
+                      lstat(target.path, &path) == 0, path.st_ino == final.st_ino, path.st_dev == final.st_dev,
+                      lstat(url.path, &source) == 0, source.st_ino == original.st_ino, source.st_dev == original.st_dev,
+                      rename(target.path, url.path) == 0 else { return false }
+                let previous = descriptor
+                descriptor = candidate; candidate = -1; close(previous)
+                isFilesystemCompressed = true
+                return true
+            }
+        } catch { return false }
     }
     deinit {
         if descriptor >= 0 { unlink(url.path); close(descriptor) }

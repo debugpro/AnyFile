@@ -366,6 +366,7 @@ final class VolumeRecoveryTests: XCTestCase {
         try put("folder/keep.txt"); try put("remove.txt")
         let scope = try VolumeEventScope.capture(root: root.path, storage: store.directory.path)
         let first = try VolumeFileEvents(scope: scope) { _ in }
+        try first.prepareInitialBoundary()
         let checkpoint = first.startCheckpoint
         first.stop()
         try FileManager.default.moveItem(at: root.appendingPathComponent("folder"), to: root.appendingPathComponent("renamed"))

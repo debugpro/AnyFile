@@ -40,39 +40,78 @@ final class BulkDirectoryScannerTests: XCTestCase {
         let excluded = root.appendingPathComponent("folder-15").path
         let reference = records(try DirectoryIndexer.scan(root: root.path, excluding: excluded,
             limit: 3000, strict: true, token: SnapshotToken(), traversal: .bulkSerial))
-        for (workers, batchSize) in [1, 2, 4, 8, 16].flatMap({ workers in
-            [1, 7, 128, 1024].map { (workers, $0) }
-        }) {
-            for limit in [1, 129, 777, 3000] {
-                var paths: [String] = [], actual: [Data: Record] = [:]
-                let summary = try ParallelDirectoryScanner.walk(root: root.path, excluding: excluded,
-                    limit: limit, strict: false, additionalExclusions: [], allowUnreadableRoot: false,
-                    workers: workers, progress: nil, batchSize: batchSize) { name, parent, entry in
-                    XCTAssertTrue(parent == .max || Int(parent) < paths.count)
-                    let path = (parent == .max ? root.path : paths[Int(parent)]) + "/" + name
-                    paths.append(path)
-                    XCTAssertNil(actual.updateValue(Record(kind: entry.kind, metadata: entry.metadata,
-                        observation: entry.observation), forKey: Data(path.utf8)))
+        func run(prepared: Bool, limit: Int, strict: Bool, workers: Int, batchSize: Int,
+                 consumer: @escaping (String, UInt32, TreeEntry) throws -> Void) throws -> ScanSummary {
+            let preparedAppend: ParallelDirectoryScanner.PreparedAppend? = prepared ? { names, parents, pending in
+                for row in parents.indices {
+                    XCTAssertEqual(Data(names.name(at: row).utf8), Data(pending[row].name.utf8))
+                    XCTAssertEqual(names.kind(at: row), pending[row].entry.kind)
+                    try consumer(names.name(at: row), parents[row], pending[row].entry)
                 }
-                XCTAssertEqual(summary.count, min(limit, reference.count))
-                XCTAssertEqual(summary.coverage.reachedLimit, limit < reference.count)
-                XCTAssertEqual(summary.coverage.errors, 0)
-                if limit >= reference.count { XCTAssertEqual(actual, reference) }
-            }
-            for strict in [false, true] {
-                var callbacks = 0
-                XCTAssertThrowsError(try ParallelDirectoryScanner.walk(root: root.path, excluding: excluded,
-                    limit: 3000, strict: strict, additionalExclusions: [], allowUnreadableRoot: false,
-                    workers: workers, progress: nil, batchSize: batchSize) { _, _, _ in
-                    callbacks += 1
-                    if callbacks == 50 { throw NSError(domain: "parallel-consumer", code: 19) }
-                }) { XCTAssertEqual(($0 as NSError).domain, "parallel-consumer") }
-                XCTAssertEqual(callbacks, 50, "All workers stop before returning a caller failure")
-                XCTAssertThrowsError(try ParallelDirectoryScanner.walk(root: root.path, excluding: excluded,
-                    limit: 129, strict: true, additionalExclusions: [], allowUnreadableRoot: false,
-                    workers: workers, progress: nil, batchSize: batchSize) { _, _, _ in })
+            } : nil
+            return try ParallelDirectoryScanner.walk(root: root.path, excluding: excluded,
+                limit: limit, strict: strict, additionalExclusions: [], allowUnreadableRoot: false,
+                workers: workers, progress: nil, batchSize: batchSize,
+                appendPrepared: preparedAppend, append: consumer)
+        }
+        for prepared in [false, true] {
+            for (workers, batchSize) in [1, 2, 4, 8, 16].flatMap({ workers in
+                [1, 7, 128, 1024].map { (workers, $0) }
+            }) {
+                for limit in [1, 129, 777, 3000] {
+                    var paths: [String] = [], actual: [Data: Record] = [:]
+                    let summary = try run(prepared: prepared, limit: limit, strict: false, workers: workers, batchSize: batchSize) { name, parent, entry in
+                        XCTAssertTrue(parent == .max || Int(parent) < paths.count)
+                        let path = (parent == .max ? root.path : paths[Int(parent)]) + "/" + name
+                        paths.append(path)
+                        XCTAssertNil(actual.updateValue(Record(kind: entry.kind, metadata: entry.metadata,
+                            observation: entry.observation), forKey: Data(path.utf8)))
+                    }
+                    XCTAssertEqual(summary.count, min(limit, reference.count))
+                    XCTAssertEqual(summary.coverage.reachedLimit, limit < reference.count)
+                    XCTAssertEqual(summary.coverage.errors, 0)
+                    if limit >= reference.count { XCTAssertEqual(actual, reference) }
+                }
+                for strict in [false, true] {
+                    var callbacks = 0
+                    XCTAssertThrowsError(try run(prepared: prepared, limit: 3000, strict: strict, workers: workers, batchSize: batchSize) { _, _, _ in
+                        callbacks += 1
+                        if callbacks == 50 { throw NSError(domain: "parallel-consumer", code: 19) }
+                    }) { XCTAssertEqual(($0 as NSError).domain, "parallel-consumer") }
+                    XCTAssertEqual(callbacks, 50, "All workers stop before returning a caller failure")
+                    XCTAssertThrowsError(try run(prepared: prepared, limit: 129, strict: true, workers: workers, batchSize: batchSize) { _, _, _ in })
+                }
             }
         }
+    }
+
+    func testPreparedScanReleasesBatchesAndConsumerAfterCompletion() throws {
+        let root = URL(fileURLWithPath: "/private/tmp/em-prepared-lifetime-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for folder in 0..<12 {
+            let directory = root.appendingPathComponent("目录-\(folder)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for file in 0..<13 { try Data().write(to: directory.appendingPathComponent("文件-\(file).txt")) }
+        }
+        final class Sentinel {}
+        var owner: Sentinel? = Sentinel(); weak var retired = owner
+        weak var lastBatch: IndexSnapshot?
+        var builder = SnapshotBuilder()
+        var consumer: ParallelDirectoryScanner.PreparedAppend? = { [held = owner!] names, parents, _ in
+            withExtendedLifetime(held) {}
+            lastBatch = names
+            try builder.append(contentsOf: names, rows: 0..<parents.count)
+        }
+        let summary = try ParallelDirectoryScanner.walk(root: root.path, excluding: "/private/tmp/em-no-prepared-storage",
+            limit: 1000, strict: true, additionalExclusions: [], allowUnreadableRoot: false,
+            workers: 4, progress: nil, batchSize: 7, appendPrepared: consumer) { _, _, _ in
+                XCTFail("Prepared scans must use the batch consumer")
+            }
+        XCTAssertEqual(summary.count, 168)
+        XCTAssertEqual(builder.finish().count, 168)
+        XCTAssertNil(lastBatch, "The destination columns must not retain prepared batch objects")
+        consumer = nil; owner = nil
+        XCTAssertNil(retired, "Finished operations must release the consumer's captures")
     }
 
     func testCompletedReadAheadOperationDoesNotRetainDirectoryReader() throws {

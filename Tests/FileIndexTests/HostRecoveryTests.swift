@@ -217,7 +217,14 @@ final class HostRecoveryTests: XCTestCase {
         let first = try start(); XCTAssertTrue(first.status().manifest?.coverage.isPartial == true); first.stop()
         try put("offline.txt")
         let second = try start()
-        try waitFor(second) { second.status().manifest?.entryCount == 3 }
+        defer { second.stop() }
+        // Publication makes the new rows readable before flush finishes garbage
+        // collection and publishes its final coverage state. Observe both fields
+        // from one status snapshot after that asynchronous update completes.
+        try waitFor(second) {
+            let status = second.status()
+            return status.manifest?.entryCount == 3 && status.state == "partial"
+        }
         XCTAssertEqual(second.status().fullScans, 0)
         XCTAssertEqual(second.status().state, "partial")
         second.stop()

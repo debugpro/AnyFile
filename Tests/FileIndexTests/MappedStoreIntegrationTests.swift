@@ -53,6 +53,53 @@ final class MappedStoreIntegrationTests: XCTestCase {
         XCTAssertEqual(oldQuery.allEntryIDs(), expectedOld)
     }
 
+    func testPackedTransactionsPreserveMovesLinksUnicodeQueriesAndRecoveryCursor() throws {
+        let writer = try IndexWriter(directory: store.directory)
+        let held = try seed(writer, mapped: true), heldIDs = try held.query(SearchRequest(literal: "")).allEntryIDs()
+        var current = held, tree = try store.loadTree().tree
+        for step in 0..<12 {
+            if step == 2 {
+                try FileManager.default.moveItem(at: root.appendingPathComponent("dir"), to: root.appendingPathComponent("archive"))
+            }
+            if step == 3 {
+                try FileManager.default.linkItem(at: root.appendingPathComponent("a.txt"), to: root.appendingPathComponent("hardlink.txt"))
+            }
+            if step == 5 {
+                try FileManager.default.moveItem(at: root.appendingPathComponent("archive"), to: root.appendingPathComponent("dir"))
+                try FileManager.default.removeItem(at: root.appendingPathComponent("hardlink.txt"))
+            }
+            try put("created-\(step).txt", "generation \(step)")
+            if step > 0 { try FileManager.default.removeItem(at: root.appendingPathComponent("created-\(step - 1).txt")) }
+            try put("a.txt", String(repeating: "x", count: step + 1))
+            _ = try tree.refresh(paths: [], limit: 1000, shallowDirectories: [root.path])
+            let state = try XCTUnwrap(writer.recoveryHeader())
+            let position = RecoveryPosition(binding: state.binding, eventID: state.eventID + 1, lastFullScan: state.lastFullScan)
+            current = try writer.commitPaged(previous: current, replacement: tree,
+                changes: DeltaSegment.changes(in: tree, paths: tree.changedPaths), token: writer.nextToken(), position: position)
+            tree.entries = current.identities!.entryTable; tree.discardCommittedChanges()
+            if step % 4 == 3 {
+                // Exercise packs independently of size policy, using real inode
+                // observations and directory moves in a small filesystem fixture.
+                let (bytes, reference) = try DeltaPack.encode(ArraySlice(XCTUnwrap(current.manifest.deltas)), directory: writer.canonical)
+                try bytes.write(to: writer.canonical.appendingPathComponent(reference.file))
+                let old = current.manifest
+                let manifest = IndexManifest(formatVersion: 5, token: old.token, root: old.root,
+                    startedAt: old.startedAt, completedAt: old.completedAt, entryCount: old.entryCount,
+                    coverage: old.coverage, segment: old.segment, segmentBytes: old.segmentBytes,
+                    normalization: old.normalization, base: old.base, deltas: [reference])
+                try ManifestDatabase(path: writer.canonical.appendingPathComponent("manifest.sqlite").path, writable: true).replace(manifest)
+                current = PagedFileIndexSnapshot(manifest: manifest, pages: current.pages,
+                    memoryUpdate: current.memoryUpdate, identities: current.identities)
+                _ = writer.collectGarbage()
+            }
+            let restored = try store.loadTree(), snapshot = try XCTUnwrap(restored.mappedSnapshot)
+            try assertEqual(snapshot, current)
+            try assertReplayAcrossBudgets(snapshot)
+            XCTAssertEqual(try writer.recoveryHeader()?.eventID, position.eventID)
+            XCTAssertEqual(try held.query(SearchRequest(literal: "")).allEntryIDs(), heldIDs)
+        }
+    }
+
     private var directory: URL!, root: URL!, store: PersistentIndexStore!
     override func setUpWithError() throws {
         if let path = ProcessInfo.processInfo.environment["EM_MAPPED_CRASH_BASE"],
@@ -118,13 +165,14 @@ final class MappedStoreIntegrationTests: XCTestCase {
     /// metadata, observations and identities must match ordinary live commits.
     private func assertReplayAcrossBudgets(_ snapshot: PagedFileIndexSnapshot, expectedRebuilds: Double? = nil) throws {
         let deltas = try XCTUnwrap(snapshot.manifest.deltas)
-        XCTAssertGreaterThan(deltas.count, 1)
+        XCTAssertFalse(deltas.isEmpty)
         let sizes = deltas.map(\.bytes), total = sizes.reduce(0, +)
         let mapping = try ReadOnlyMapping(url: store.directory.appendingPathComponent(snapshot.manifest.segment),
             expectedBytes: snapshot.manifest.segmentBytes)
         let base = try MappedBaseFormat.decode(mapping.bytes)
-        let boundaries = Set([1, max(1, sizes[0] - 1), sizes[0],
-            sizes[0] + sizes[1] - 1, (sizes.max() ?? 1) + 1, max(1, total / 2), total])
+        let secondSize = sizes.count > 1 ? sizes[1] : 1
+        let boundaries: Set<Int> = [1, max(1, sizes[0] - 1), sizes[0],
+            sizes[0] + secondSize - 1, (sizes.max() ?? 1) + 1, max(1, total / 2), total]
         for budget in boundaries.sorted() {
             var profile: [String: Double] = [:]
             let loaded = try store.restoreMapped(manifest: snapshot.manifest, base: base,

@@ -2,15 +2,16 @@ import Foundation
 import Darwin
 import SearchCore
 
-public enum BrowseSort: String, Codable, CaseIterable { case name, path, size, modified }
 
-/// A pinned immutable generation and eight bytes per match, with arbitrary-offset pages.
+
+/// A pinned immutable generation and arbitrary-offset pages. Complete unsorted
+/// results use an implicit interval; filtered unsorted results keep adaptive bits/rows.
 /// Whole-result sorting never copies all paths/metadata into the window process.
 final class BrowseResult {
-    enum Reuse: Equatable { case none, identical, filtered, merged, repacked, reversed }
+    enum Reuse: Equatable { case none, identical, filtered, merged, repacked, reversed, sortedIndex }
     let snapshot: PagedFileIndexSnapshot
     let status: ResidentStatus
-    let rows: [UInt64] // High 32 bits: page; low 32 bits: local row.
+    let rows: BrowseRows // High 32 bits: page; low 32 bits: local row.
     let elapsedMs: Double
     let selectedRow: Int?
     let reuse: Reuse
@@ -21,34 +22,106 @@ final class BrowseResult {
 
     init(snapshot: PagedFileIndexSnapshot, status: ResidentStatus, query: String, sort: BrowseSort,
          ascending: Bool, selection: StableEntryID?, cancellation: CancellationToken,
-         previous: BrowseResult? = nil, ordered: Bool = true) throws {
+         previous: BrowseResult? = nil, ordered: Bool = true, sortCache: BrowseSortCache? = nil) throws {
         let began = monotonicMilliseconds()
         let pattern = FilenamePattern(query)
         self.pattern = pattern; self.sort = sort; self.ascending = ascending; self.ordered = ordered
         if cancellation.isCancelled { throw SearchError.cancelled }
-        var addresses: [UInt64]
+        if !ordered && pattern.matchesEveryName {
+            self.snapshot = snapshot; self.status = status
+            rows = BrowseRows(all: snapshot); reuse = .none
+            if let selection, let path = snapshot.path(for: selection), let address = snapshot.address(atPath: path) {
+                selectedRow = rows.firstIndex(of: address)
+            } else { selectedRow = nil }
+            if cancellation.isCancelled { throw SearchError.cancelled }
+            elapsedMs = monotonicMilliseconds() - began
+            return
+        }
         if !ordered {
-            // Search cursors already emit page/row order. Keep that order until
-            // the user explicitly selects a column; no sort keys or comparisons.
-            addresses = try Self.collectAndSort(snapshot: snapshot, pattern: pattern, sort: sort,
-                ascending: true, cancellation: cancellation, ordered: false)
-            reuse = .none
+            let resultRows: BrowseRows
+            if let previous, !previous.ordered, snapshot === previous.snapshot, pattern == previous.pattern {
+                resultRows = previous.rows; reuse = .identical
+            } else if let previous, !previous.ordered, snapshot === previous.snapshot,
+                      pattern.isRefinement(of: previous.pattern), previous.rows.count < max(4096, snapshot.count / 8) {
+                if let candidates = previous.rows.indexedMatches {
+                    let filtered = try candidates.selectingMatches(pattern: pattern, cancellation: cancellation)
+                    resultRows = try BrowseRows(matches: filtered, cancellation: cancellation)
+                } else {
+                    var addresses: [UInt64] = []
+                    for (index, address) in previous.rows.enumerated() {
+                        if index & 4095 == 0, cancellation.isCancelled { throw SearchError.cancelled }
+                        if pattern.matches(snapshot: snapshot.pages[Int(address >> 32)].search, row: Int(address & 0xffffffff)) {
+                            addresses.append(address)
+                        }
+                    }
+                    resultRows = BrowseRows(addresses)
+                }
+                reuse = .filtered
+            } else {
+                let matches = try SegmentedSearchEngine().search(pattern,
+                    snapshot: snapshot.search, cancellation: cancellation)
+                resultRows = try BrowseRows(matches: matches, cancellation: cancellation); reuse = .none
+            }
+            if cancellation.isCancelled { throw SearchError.cancelled }
+            self.snapshot = snapshot; self.status = status; rows = resultRows
+            if let selection, let path = snapshot.path(for: selection), let address = snapshot.address(atPath: path) {
+                selectedRow = rows.firstIndex(of: address)
+            } else { selectedRow = nil }
+            elapsedMs = monotonicMilliseconds() - began
+            return
+        }
+        if let previous, previous.ordered, snapshot === previous.snapshot, sort == previous.sort,
+           ascending == previous.ascending,
+           pattern == previous.pattern || pattern.matchesEveryName && previous.pattern.matchesEveryName {
+            self.snapshot = snapshot; self.status = status; rows = previous.rows; reuse = .identical
+            if let selection, let path = snapshot.path(for: selection), let address = snapshot.address(atPath: path) {
+                selectedRow = rows.firstIndex(of: address)
+            } else { selectedRow = nil }
+            if cancellation.isCancelled { throw SearchError.cancelled }
+            elapsedMs = monotonicMilliseconds() - began
+            return
+        }
+        let resultRows: BrowseRows
+        let cached = sortCache?.lookup(snapshot, sort: sort, ascending: ascending)
+        let sparsePredecessor = previous.map { $0.ordered && snapshot === $0.snapshot &&
+            $0.rows.count < max(4096, snapshot.count / 8) && sort == $0.sort && ascending == $0.ascending &&
+            pattern.isRefinement(of: $0.pattern) } ?? false
+        if let cached, let coordinates = cached.rows.packedCoordinates, !sparsePredecessor {
+            if pattern.matchesEveryName, cached.coverage == nil {
+                resultRows = cached.rows; reuse = .sortedIndex
+            } else {
+                let matches = try SegmentedSearchEngine().search(pattern, snapshot: snapshot.search, cancellation: cancellation)
+                if matches.totalCount >= max(4096, snapshot.count / 16), try cached.covers(matches, cancellation: cancellation) {
+                    resultRows = BrowseRows(ordered: try matches.selectingOrder(coordinates, cancellation: cancellation))
+                    reuse = .sortedIndex
+                } else {
+                    resultRows = BrowseRows(try Self.collectAndSort(snapshot: snapshot, pattern: pattern, sort: sort,
+                        ascending: ascending, cancellation: cancellation, matches: matches)); reuse = .none
+                    sortCache?.store(resultRows, snapshot: snapshot, sort: sort, ascending: ascending, coverage: matches)
+                }
+            }
         } else if let previous, previous.ordered, let reversed = try previous.reversing(snapshot: snapshot, pattern: pattern, sort: sort,
                                                                ascending: ascending, cancellation: cancellation) {
-            addresses = reversed; reuse = .reversed
+            resultRows = BrowseRows(reversed); reuse = .reversed
         } else if let previous, previous.ordered, let refined = try previous.refining(snapshot: snapshot, pattern: pattern, sort: sort,
                                                                     ascending: ascending, cancellation: cancellation) {
-            addresses = refined.0; reuse = refined.1
+            resultRows = BrowseRows(refined.0); reuse = refined.1
+        } else if let sortCache, sortCache.canStore(snapshot), !pattern.matchesEveryName {
+            let matches = try SegmentedSearchEngine().search(pattern, snapshot: snapshot.search, cancellation: cancellation)
+            resultRows = BrowseRows(try Self.collectAndSort(snapshot: snapshot, pattern: pattern, sort: sort,
+                ascending: ascending, cancellation: cancellation, matches: matches)); reuse = .none
+            sortCache.store(resultRows, snapshot: snapshot, sort: sort, ascending: ascending, coverage: matches)
         } else {
             reuse = .none
-            addresses = try Self.collectAndSort(snapshot: snapshot, pattern: pattern, sort: sort,
-                ascending: ascending, cancellation: cancellation)
+            resultRows = BrowseRows(try Self.collectAndSort(snapshot: snapshot, pattern: pattern, sort: sort,
+                ascending: ascending, cancellation: cancellation))
         }
         if cancellation.isCancelled { throw SearchError.cancelled }
         if let selection, let path = snapshot.path(for: selection), let address = snapshot.address(atPath: path) {
-            selectedRow = addresses.firstIndex(of: address)
+            selectedRow = resultRows.firstIndex(of: address)
         } else { selectedRow = nil }
-        self.snapshot = snapshot; self.status = status; rows = addresses
+        self.snapshot = snapshot; self.status = status; rows = resultRows
+        sortCache?.store(resultRows, snapshot: snapshot, sort: sort, ascending: ascending)
         elapsedMs = monotonicMilliseconds() - began
     }
 
@@ -77,7 +150,7 @@ final class BrowseResult {
                 first -= 1
             }
             if end == rows.count {
-                if first == 0 { return rows } // One tie group has the same order in either direction.
+                if first == 0 { return rows.materialized } // One tie group has the same order in either direction.
                 output.reserveCapacity(rows.count)
             }
             // Equal-key rows already use ascending canonical coordinates even
@@ -93,7 +166,7 @@ final class BrowseResult {
     /// which costs more than a fresh numeric sort on dense mapped results.
     private func reversingNumeric<Key: RecordSortKey>(snapshot: PagedFileIndexSnapshot,
         cancellation: CancellationToken, key: Key.Type) throws -> [UInt64] {
-        guard !rows.isEmpty else { return rows }
+        guard !rows.isEmpty else { return rows.materialized }
         func value(at index: Int) -> Key {
             let address = rows[index]
             return snapshot.pages[Int(address >> 32)].entries.sortKey(at: Int(address & 0xffffffff), as: key)
@@ -112,7 +185,7 @@ final class BrowseResult {
                 first -= 1
             }
             if end == rows.count {
-                if first == 0 { return rows }
+                if first == 0 { return rows.materialized }
                 output.reserveCapacity(rows.count)
             }
             output.append(contentsOf: rows[first..<end]); end = first
@@ -149,7 +222,7 @@ final class BrowseResult {
             // Compaction changes physical pages, not canonical row positions or
             // any sort keys. Preserve the complete sorted result, translating
             // only its eight-byte coordinates into the new immutable layout.
-            if snapshot.search.starts == self.snapshot.search.starts { return (rows, .repacked) }
+            if snapshot.search.starts == self.snapshot.search.starts { return (rows.materialized, .repacked) }
             var translated: [UInt64] = []; translated.reserveCapacity(rows.count)
             let starts = snapshot.search.starts
             for (index, address) in rows.enumerated() {
@@ -199,7 +272,7 @@ final class BrowseResult {
         if sameCoordinates, samePattern {
             // Array COW shares coordinates, while hits read the new snapshot's
             // metadata/identities. There is no retained chain of previous results.
-            return (rows, .identical)
+            return (rows.materialized, .identical)
         }
         if sameCoordinates, !samePattern,
            try prefersFullScan(snapshot: snapshot, pattern: pattern, sort: sort, cancellation: cancellation) { return nil }
@@ -263,10 +336,11 @@ final class BrowseResult {
 
     private static func collectAndSort(snapshot: PagedFileIndexSnapshot, pattern: FilenamePattern, sort: BrowseSort,
                                        ascending: Bool, cancellation: CancellationToken,
-                                       pageIndices: [Int]? = nil, ordered: Bool = true) throws -> [UInt64] {
+                                       pageIndices: [Int]? = nil, ordered: Bool = true,
+                                       matches supplied: SegmentedResultHandle? = nil) throws -> [UInt64] {
         let indices = pageIndices ?? Array(snapshot.pages.indices)
         let search = pageIndices == nil ? snapshot.search : SegmentedIndexSnapshot(segments: indices.map { snapshot.pages[$0].search }, token: snapshot.manifest.token)
-        let matches = try SegmentedSearchEngine().search(SearchRequest(literal: pattern.candidate, topK: 0), snapshot: search, cancellation: cancellation)
+        let matches = try supplied ?? SegmentedSearchEngine().search(pattern, snapshot: search, cancellation: cancellation)
         let cursor = matches.makeCursor()
         var addresses: [UInt64] = [], page = 0
         addresses.reserveCapacity(matches.totalCount)
@@ -278,9 +352,7 @@ final class BrowseResult {
                 let global = Int(id - 1)
                 while page + 1 < indices.count && search.starts[page + 1] <= global { page += 1 }
                 let row = global - search.starts[page], originalPage = indices[page]
-                if !pattern.isGlob || pattern.matches(snapshot: snapshot.pages[originalPage].search, row: row) {
-                    addresses.append(UInt64(originalPage) << 32 | UInt64(row))
-                }
+                addresses.append(UInt64(originalPage) << 32 | UInt64(row))
             }
         }
         guard ordered else { return addresses }
@@ -356,22 +428,52 @@ private func sortNames(_ addresses: inout [UInt64], snapshot: PagedFileIndexSnap
         }
         return
     }
-    for index in addresses.indices {
-        if index & 4095 == 0, cancellation.isCancelled { throw SearchError.cancelled }
-        let address = addresses[index], page = Int(address >> 32), row = Int(address & 0xffffffff)
-        let prefix = snapshot.pages[page].search.naturalNamePrefix(at: row)
-        addresses[index] = UInt64(prefix) << 32 | UInt64(page << rowBits | row)
+    let first = addresses[0]
+    var plan = try NaturalNameSortPlan(first: snapshot.pages[Int(first >> 32)].search, row: Int(first & 0xffffffff))
+    try addresses.withUnsafeBufferPointer { coordinates in
+        var start = 0
+        while start < coordinates.count {
+            let page = Int(coordinates[start] >> 32)
+            var end = start + 1
+            while end < coordinates.count && Int(coordinates[end] >> 32) == page { end += 1 }
+            try plan.observe(snapshot.pages[page].search, coordinates: UnsafeBufferPointer(rebasing: coordinates[start..<end]),
+                page: UInt32(page), cancellation: cancellation)
+            start = end
+        }
     }
-    var comparisons = 0
-    try addresses.sort { left, right in
-        comparisons += 1
-        if comparisons & 4095 == 0, cancellation.isCancelled { throw SearchError.cancelled }
-        let a = left >> 32, b = right >> 32
-        if a != b { return ascending ? a < b : a > b }
-        let l = left & 0xffffffff, r = right & 0xffffffff
-        let order = snapshot.pages[Int(l >> rowBits)].search.compareName(at: Int(l & rowMask),
-            to: snapshot.pages[Int(r >> rowBits)].search, row: Int(r & rowMask))
-        return order == 0 ? l < r : ascending ? order < 0 : order > 0
+    try addresses.withUnsafeMutableBufferPointer { coordinates in
+        var start = 0
+        while start < coordinates.count {
+            let page = Int(coordinates[start] >> 32)
+            var end = start + 1
+            while end < coordinates.count && Int(coordinates[end] >> 32) == page { end += 1 }
+            try plan.pack(snapshot.pages[page].search, coordinates: UnsafeMutableBufferPointer(rebasing: coordinates[start..<end]),
+                page: UInt32(page), cancellation: cancellation)
+            start = end
+        }
+    }
+    if let base = snapshot.canonicalBaseForPathSort {
+        // This provenance check proves packed page*4096+row equals the row in
+        // the retained base's flat names, including owned initial scan columns.
+        if plan.usesNumericRange {
+            try NaturalNameSortPlan.sortPackedCoordinates(&addresses, snapshot: base.search,
+                ascending: ascending, cancellation: cancellation)
+        } else {
+            try NaturalNameSortPlan.sortRefiningPackedCoordinates(&addresses, snapshot: base.search,
+                ascending: ascending, cancellation: cancellation)
+        }
+    } else {
+        var comparisons = 0
+        try addresses.sort { left, right in
+            comparisons += 1
+            if comparisons & 4095 == 0, cancellation.isCancelled { throw SearchError.cancelled }
+            let a = left >> 32, b = right >> 32
+            if a != b { return ascending ? a < b : a > b }
+            let l = left & 0xffffffff, r = right & 0xffffffff
+            let order = snapshot.pages[Int(l >> rowBits)].search.compareName(at: Int(l & rowMask),
+                to: snapshot.pages[Int(r >> rowBits)].search, row: Int(r & rowMask))
+            return order == 0 ? l < r : ascending ? order < 0 : order > 0
+        }
     }
     for index in addresses.indices {
         if index & 4095 == 0, cancellation.isCancelled { throw SearchError.cancelled }
@@ -513,6 +615,7 @@ final class BrowseSessions {
     }
     private let lock = NSLock()
     private let worker = DispatchQueue(label: "anyfile.browse", qos: .userInitiated)
+    private let sortCache = BrowseSortCache() // Accessed only on worker.
     private var jobs: [UUID: Job] = [:]
     private var timer: DispatchSourceTimer?
 
@@ -528,6 +631,7 @@ final class BrowseSessions {
         for (client, job) in jobs where monotonicMilliseconds() - job.touched > 120_000 {
             job.cancellation.cancel(); jobs.removeValue(forKey: client)
         }
+        worker.async { [weak self] in self?.sortCache.expire(before: monotonicMilliseconds() - 120_000) }
     }
     func touch(_ client: UUID?) {
         guard let client else { return }
@@ -536,6 +640,13 @@ final class BrowseSessions {
     func cancel(_ client: UUID) {
         lock.lock(); defer { lock.unlock() }
         jobs.removeValue(forKey: client)?.cancellation.cancel()
+        if jobs.isEmpty {
+            worker.async { [weak self] in
+                guard let self else { return }
+                self.lock.lock(); let empty = self.jobs.isEmpty; self.lock.unlock()
+                if empty { self.sortCache.clear() }
+            }
+        }
     }
     func begin(_ request: LiveRequest, resident: ResidentIndex) throws -> LiveResponse {
         let ordered = request.sort != "index"
@@ -544,7 +655,8 @@ final class BrowseSessions {
         let job = try Job()
         lock.lock()
         // Capture before removing a same-client job. Only the submitted work owns
-        // this predecessor; there is no global cache pinning old generations.
+        // this predecessor. The worker separately owns at most one bounded
+        // covered order, invalidated on generation/key changes or idle expiry.
         let previous = request.resultID.flatMap { id in jobs.values.first(where: { $0.id == id })?.result }
         jobs.removeValue(forKey: client)?.cancellation.cancel()
         if jobs.count >= 2, let oldest = jobs.min(by: { $0.value.touched < $1.value.touched }) {
@@ -561,7 +673,7 @@ final class BrowseSessions {
                 }
                 let result = try BrowseResult(snapshot: snapshot, status: status, query: query, sort: sort,
                     ascending: request.ascending ?? true, selection: request.selection, cancellation: job.cancellation,
-                    previous: previous, ordered: ordered)
+                    previous: previous, ordered: ordered, sortCache: self.sortCache)
                 self.lock.lock()
                 if self.jobs[client] === job { job.result = result }
                 self.lock.unlock()

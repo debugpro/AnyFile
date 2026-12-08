@@ -1,4 +1,5 @@
 import Foundation
+import AnyFileProtocol
 import Darwin
 
 /// Read-only views for column-oriented storage. Row slices keep absolute offsets
@@ -235,7 +236,42 @@ public struct SnapshotBuilder {
         }
         originalOffsets.append(UInt32(originals.count)); offsets.append(UInt32(keys.count)); kinds.append(kind)
     }
-    /// Copy validated immutable name columns; metadata replay can supply a newer kind.
+    /// Append a prepared contiguous block with one capacity check and scoped
+    /// byte borrows. Offsets are rebased; no strings are decoded or normalized.
+    public mutating func append(contentsOf source: IndexSnapshot, rows: Range<Int>) throws {
+        guard rows.lowerBound >= 0, rows.upperBound <= source.count else {
+            throw SearchError.invalidRequest("Snapshot rows outside bounds")
+        }
+        if rows.isEmpty { return }
+        guard rows.count <= Int(UInt32.max) - 1 - kinds.count else { throw SearchError.capacityExceeded }
+        if source.fragments != nil {
+            var names = 0, keyBytes = 0
+            for row in rows {
+                names += source.nameByteCount(at: row); keyBytes += source.keyByteCount(at: row)
+                guard names <= Int(UInt32.max) - originals.count,
+                      keyBytes <= Int(UInt32.max) - keys.count else { throw SearchError.capacityExceeded }
+            }
+            for row in rows { try append(copying: source, row: row) }
+            return
+        }
+        let firstName = Int(source.originalOffsets[rows.lowerBound]), lastName = Int(source.originalOffsets[rows.upperBound])
+        let firstKey = Int(source.offsets[rows.lowerBound]), lastKey = Int(source.offsets[rows.upperBound])
+        guard rows.count <= Int(UInt32.max) - 1 - kinds.count,
+              lastName - firstName <= Int(UInt32.max) - originals.count,
+              lastKey - firstKey <= Int(UInt32.max) - keys.count else { throw SearchError.capacityExceeded }
+        let nameBase = UInt32(originals.count), keyBase = UInt32(keys.count)
+        source.originalBytes.withUnsafeBufferPointer { originals.append(contentsOf: $0[firstName..<lastName]) }
+        source.keys.withUnsafeBufferPointer { keys.append(contentsOf: $0[firstKey..<lastKey]) }
+        source.originalOffsets.withUnsafeBufferPointer { input in
+            for row in rows { originalOffsets.append(nameBase + (input[row + 1] - UInt32(firstName))) }
+        }
+        source.offsets.withUnsafeBufferPointer { input in
+            for row in rows { offsets.append(keyBase + (input[row + 1] - UInt32(firstKey))) }
+        }
+        source.kinds.withUnsafeBufferPointer { kinds.append(contentsOf: $0[rows]) }
+    }
+
+    /// Copy one validated immutable row; metadata replay can supply a newer kind.
     public mutating func append(copying source: IndexSnapshot, row: Int, kind: UInt8? = nil) throws {
         guard (0..<source.count).contains(row) else { throw SearchError.invalidRequest("Snapshot row outside bounds") }
         if let fragments = source.fragments {

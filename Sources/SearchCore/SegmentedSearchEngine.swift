@@ -21,10 +21,63 @@ public final class SegmentedResultHandle {
     public let totalCount: Int
     public let top: [RankedHit]
     public let metrics: SearchMetrics
-    fileprivate let results: [ResultHandle]
+    let results: [ResultHandle]
+    private let matchStarts: [Int]
     init(snapshot: SegmentedIndexSnapshot, results: [ResultHandle], top: [RankedHit], metrics: SearchMetrics) {
-        self.snapshot = snapshot; self.results = results; self.top = top; self.metrics = metrics
-        totalCount = results.reduce(0) { $0 + $1.totalCount }
+        self.snapshot = snapshot; self.results = results; self.top = top
+        var starts = [0]
+        for result in results { starts.append(starts.last! + result.totalCount) }
+        matchStarts = starts; totalCount = starts.last!
+        self.metrics = metrics.addingRetainedBytes(starts.count * MemoryLayout<Int>.stride)
+    }
+    /// Includes rank/select directories; excludes the shared immutable index.
+    public var indexedRetainedBytes: Int {
+        metrics.retainedBytes
+    }
+    public func location(atMatchIndex index: Int) -> (segment: Int, row: Int)? {
+        guard index >= 0, index < totalCount else { return nil }
+        var low = 0, high = results.count
+        while low < high {
+            let middle = (low + high) / 2
+            if matchStarts[middle] <= index { low = middle + 1 } else { high = middle }
+        }
+        let segment = low - 1
+        guard let row = results[segment].row(atMatchIndex: index - matchStarts[segment]) else { return nil }
+        return (segment, Int(row))
+    }
+    public func matchIndex(segment: Int, row: Int) -> Int? {
+        guard segment >= 0, segment < results.count, row >= 0, row < snapshot.segments[segment].count,
+              let index = results[segment].matchIndex(ofRow: UInt32(row)) else { return nil }
+        return matchStarts[segment] + index
+    }
+    /// Preserve segment coordinates and exact membership while constructing a
+    /// compact unranked subset. No predecessor query or result chain is retained.
+    public func selectingMatches(cancellation: CancellationToken? = nil,
+                                 where include: (Int, Int) throws -> Bool) throws -> SegmentedResultHandle {
+        let began = monotonicMilliseconds()
+        var selected: [ResultHandle] = []
+        for (segment, result) in results.enumerated() {
+            selected.append(try result.selectingMatches(cancellation: cancellation) { try include(segment, $0) })
+        }
+        if cancellation?.isCancelled == true { throw SearchError.cancelled }
+        let elapsed = monotonicMilliseconds() - began
+        let metrics = SearchMetrics(preparationMs: 0, scanWallMs: elapsed, workerScanRankMs: elapsed,
+            workerFinalizeMs: 0, mergeMs: 0, totalMs: elapsed,
+            retainedBytes: selected.reduce(0) { $0 + $1.metrics.retainedBytes },
+            bitmapChunks: selected.reduce(0) { $0 + $1.metrics.bitmapChunks },
+            sparseChunks: selected.reduce(0) { $0 + $1.metrics.sparseChunks })
+        return SegmentedResultHandle(snapshot: snapshot, results: selected, top: [], metrics: metrics)
+    }
+    public func selectingMatches(pattern: FilenamePattern, cancellation: CancellationToken? = nil) throws -> SegmentedResultHandle {
+        let began = monotonicMilliseconds()
+        let selected = try results.map { try $0.selectingMatches(pattern: pattern, cancellation: cancellation) }
+        if cancellation?.isCancelled == true { throw SearchError.cancelled }
+        let elapsed = monotonicMilliseconds() - began
+        return SegmentedResultHandle(snapshot: snapshot, results: selected, top: [], metrics: SearchMetrics(
+            preparationMs: 0, scanWallMs: elapsed, workerScanRankMs: elapsed, workerFinalizeMs: 0,
+            mergeMs: 0, totalMs: elapsed, retainedBytes: selected.reduce(0) { $0 + $1.metrics.retainedBytes },
+            bitmapChunks: selected.reduce(0) { $0 + $1.metrics.bitmapChunks },
+            sparseChunks: selected.reduce(0) { $0 + $1.metrics.sparseChunks }))
     }
     public func contains(entryID: UInt64) -> Bool {
         guard entryID > 0, entryID <= snapshot.count else { return false }
@@ -68,6 +121,16 @@ public struct SegmentedSearchEngine {
     public init(configuration: EngineConfiguration = EngineConfiguration()) { self.configuration = configuration }
     public func search(_ request: SearchRequest, snapshot: SegmentedIndexSnapshot,
                        cancellation: CancellationToken? = nil) throws -> SegmentedResultHandle {
+        try search(request, snapshot: snapshot, cancellation: cancellation, pattern: nil)
+    }
+    /// The pattern is compiled once; each page executes its native plan directly.
+    public func search(_ pattern: FilenamePattern, snapshot: SegmentedIndexSnapshot, kind: UInt8? = nil,
+                       cancellation: CancellationToken? = nil) throws -> SegmentedResultHandle {
+        try search(SearchRequest(literal: pattern.candidate, kind: kind, topK: 0), snapshot: snapshot,
+                   cancellation: cancellation, pattern: pattern)
+    }
+    private func search(_ request: SearchRequest, snapshot: SegmentedIndexSnapshot,
+                        cancellation: CancellationToken?, pattern: FilenamePattern?) throws -> SegmentedResultHandle {
         let began = monotonicMilliseconds()
         if cancellation?.isCancelled == true { throw SearchError.cancelled }
         let count = snapshot.segments.count
@@ -86,7 +149,7 @@ public struct SegmentedSearchEngine {
             DispatchQueue.concurrentPerform(iterations: workers) { worker in
                 for page in stride(from: worker, to: count, by: workers) {
                     if cancellation?.isCancelled == true { break }
-                    do { outputs[page] = try engine.search(request, snapshot: snapshot.segments[page], cancellation: cancellation) }
+                    do { outputs[page] = try engine.search(request, snapshot: snapshot.segments[page], cancellation: cancellation, pattern: pattern) }
                     catch { errors[page] = error; break }
                 }
             }

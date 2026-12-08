@@ -8,6 +8,7 @@ EverythingMacIndex/
 /benchmarks/
 *.emseg
 *.emdelta
+*.empack
 *.sqlite
 *.sqlite-*
 *.sock
@@ -29,6 +30,8 @@ EverythingMacIndex/
 !/scripts/test-persistence-cli.py
 !/scripts/test-app-service.py
 !/scripts/test-background-agent.py
+!/scripts/process-usage.c
+!/scripts/natural-sort-kernel-test.c
 
 # Editor/OS/Python caches and local credentials
 .DS_Store

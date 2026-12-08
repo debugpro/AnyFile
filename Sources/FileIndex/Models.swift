@@ -1,22 +1,9 @@
 import Foundation
 import SearchCore
 
-public struct ScanIssue: Codable, Equatable {
-    public let path: String
-    public let message: String
-}
 
-public struct ScanCoverage: Codable, Equatable {
-    public var errors = 0
-    public var samples: [ScanIssue] = []
-    public var reachedLimit = false
-    public var excludedPaths: [String] = []
-    public var isPartial: Bool { errors > 0 || reachedLimit }
-    mutating func record(_ path: String, _ error: Error) {
-        errors += 1
-        if samples.count < 20 { samples.append(ScanIssue(path: path, message: error.localizedDescription)) }
-    }
-}
+
+
 
 public struct EntryMetadata: Equatable {
     /// Observed identity only: inode can be reused and multiple paths can share it.
@@ -29,53 +16,15 @@ public struct EntryMetadata: Equatable {
     public var isDirectory: Bool { mode & 0o170000 == 0o040000 }
 }
 
-public struct IndexManifest: Codable {
-    public let formatVersion: Int
-    public let token: SnapshotToken
-    public let root: String
-    public let startedAt: Date
-    public let completedAt: Date
-    public let entryCount: Int
-    public let coverage: ScanCoverage
-    public let segment: String
-    public let segmentBytes: Int
-    public let normalization: String
-    public var base: BaseSegmentReference? = nil
-    public var deltas: [DeltaReference]? = nil
-    public var storageFiles: [String] { [segment] + (deltas ?? []).map(\.file) }
-    public var totalSegmentBytes: Int { segmentBytes + (deltas ?? []).reduce(0) { $0 + $1.bytes } }
-}
 
-public struct BaseSegmentReference: Codable {
-    public let token: SnapshotToken
-    public let entryCount: Int
-}
 
-public struct DeltaReference: Codable {
-    public let file: String
-    public let bytes: Int
-    public let parent: SnapshotToken
-    public let token: SnapshotToken
-    public let changeCount: Int
-    public let entryCount: Int
-}
 
-public struct ReclamationReport: Codable {
-    public var removedFiles = 0
-    public var removedBytes: Int64 = 0
-    public var deferred = false
-    public var error: String?
-}
 
-public struct StorageWriteReport: Codable {
-    public let mode: String
-    public let writtenBytes: Int
-    public let changedEntries: Int
-    public let activeFiles: Int
-    public var encodedOperations: Int? = nil
-    public var subtreeMoves: Int? = nil
-    public var reclamation = ReclamationReport()
-}
+
+
+
+
+
 
 public final class FileIndexSnapshot {
     public let manifest: IndexManifest
@@ -104,10 +53,47 @@ struct ScannedIndex {
     let coverage: ScanCoverage
     let search: IndexSnapshot
     let parents: [UInt32]
-    let metadata: [EntryMetadata]
-    var observations: [EntryObservation]? = nil
+    let metadata: ScanMetadata
+    let observations: ScanObservations?
+    private let encodedRecords: CompressedScanRecords?
     /// Transient uncertainty scopes, not part of the on-disk format or IPC diagnostics.
     var unreadablePaths: [String]? = nil
+
+    init(root: String, startedAt: Date, completedAt: Date, coverage: ScanCoverage,
+         search: IndexSnapshot, parents: [UInt32], metadata: [EntryMetadata],
+         observations: [EntryObservation]? = nil, unreadablePaths: [String]? = nil) {
+        self.root = root; self.startedAt = startedAt; self.completedAt = completedAt
+        self.coverage = coverage; self.search = search; self.parents = parents; self.metadata = ScanMetadata(metadata)
+        encodedRecords = nil
+        self.observations = observations.map(ScanObservations.init); self.unreadablePaths = unreadablePaths
+    }
+
+    init(root: String, startedAt: Date, completedAt: Date, coverage: ScanCoverage,
+         search: IndexSnapshot, parents: [UInt32], metadata: [EntryMetadata],
+         compactObservations: [ScanObservation], unreadablePaths: [String]? = nil) {
+        self.root = root; self.startedAt = startedAt; self.completedAt = completedAt
+        self.coverage = coverage; self.search = search; self.parents = parents; self.metadata = ScanMetadata(metadata)
+        encodedRecords = nil
+        observations = ScanObservations(metadata: metadata, compact: compactObservations)
+        self.unreadablePaths = unreadablePaths
+    }
+
+    init(root: String, startedAt: Date, completedAt: Date, coverage: ScanCoverage,
+         search: IndexSnapshot, parents: [UInt32], encodedRecords: CompressedScanRecords,
+         unreadablePaths: [String]? = nil) {
+        precondition(search.count == encodedRecords.count && parents.count == search.count)
+        self.root = root; self.startedAt = startedAt; self.completedAt = completedAt
+        self.coverage = coverage; self.search = search; self.parents = parents
+        self.encodedRecords = encodedRecords
+        metadata = ScanMetadata(encodedRecords); observations = ScanObservations(encodedRecords)
+        self.unreadablePaths = unreadablePaths
+    }
+
+    func entry(at row: Int) -> TreeEntry {
+        if let encodedRecords { return encodedRecords.entry(at: row) }
+        return TreeEntry(kind: search.kind(at: row), metadata: metadata[row], observation: observations?[row])
+    }
+
 }
 
 func invalidIndex(_ reason: String) -> SearchError {

@@ -102,11 +102,12 @@ final class MappedObservationTests: XCTestCase {
         XCTAssertEqual(store.mappedRowCount, 800 - 128, "Replacing existing slots does not grow the overlay")
         let newSlot = try XCTUnwrap((0..<256).first { !slots.contains($0) })
         store.set(nil, at: UInt32(256 + newSlot))
-        XCTAssertEqual(store.mappedRowCount, 800 - 256)
-        // Reuse the removed slot after materialization; it must not inherit the
+        XCTAssertEqual(store.mappedRowCount, 800 - 129, "A tombstone does not force real record materialization")
+        // Reuse the removed slot, now forcing materialization; it must not inherit the
         // previous object's observation or corrupt adjacent packed entries.
         expected[newSlot].observation = nil
         store.set(expected[newSlot], at: UInt32(256 + newSlot))
+        XCTAssertEqual(store.mappedRowCount, 800 - 256)
         let page = try XCTUnwrap(store.page(1))
         page.withMetadata { at in
             for slot in 0..<256 {

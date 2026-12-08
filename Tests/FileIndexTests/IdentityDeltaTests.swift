@@ -95,18 +95,56 @@ final class IdentityDeltaTests: XCTestCase {
     private func assertRejects(_ data: Data, header: IdentityDeltaHeader, operations: Int, count: Int,
                                tree: IncrementalTree, identities: EntryIdentities,
                                file: StaticString = #filePath, line: UInt = #line) throws {
+        var referenceTree = tree, referenceIDs = identities
+        XCTAssertThrowsError(try IdentityDeltaArrayReference.apply(data,
+            reference: reference(data, header: header, operations: operations, count: count),
+            to: &referenceTree, identities: &referenceIDs), file: file, line: line)
+        try assertSame(referenceTree, referenceIDs, tree, identities, file: file, line: line)
         var nextTree = tree, nextIDs = identities
         XCTAssertThrowsError(try IdentityDelta.apply(data, reference: reference(data, header: header, operations: operations, count: count),
             to: &nextTree, identities: &nextIDs), file: file, line: line)
         try assertSame(nextTree, nextIDs, tree, identities, file: file, line: line)
         XCTAssertEqual(nextIDs.token, identities.token, file: file, line: line)
     }
+    private func assertEquivalentEncoding(_ actual: EncodedDelta, _ reference: EncodedDelta,
+                                          file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(actual.operations, reference.operations, file: file, line: line)
+        XCTAssertEqual(actual.moves, reference.moves, file: file, line: line)
+        XCTAssertEqual(actual.data.prefix(8), reference.data.prefix(8), file: file, line: line)
+        let a = Data(actual.data.dropFirst(40)), b = Data(reference.data.dropFirst(40))
+        XCTAssertEqual(Data(actual.data[8..<40]), Data(SHA256.hash(data: a)), file: file, line: line)
+        XCTAssertEqual(Data(reference.data[8..<40]), Data(SHA256.hash(data: b)), file: file, line: line)
+        var left = BinaryReader(a), right = BinaryReader(b)
+        let ah = try JSONDecoder().decode(IdentityDeltaHeader.self, from: left.bytes())
+        let bh = try JSONDecoder().decode(IdentityDeltaHeader.self, from: right.bytes())
+        XCTAssertEqual(ah.parent, bh.parent, file: file, line: line)
+        XCTAssertEqual(ah.token, bh.token, file: file, line: line)
+        XCTAssertEqual(ah.session, bh.session, file: file, line: line)
+        XCTAssertEqual(ah.priorNextID, bh.priorNextID, file: file, line: line)
+        XCTAssertEqual(ah.nextID, bh.nextID, file: file, line: line)
+        // JSON key order need not be stable. Every operation byte after the
+        // decoded header must remain exactly identical, including its count.
+        XCTAssertEqual(Array(try left.takeBytes(left.remaining)),
+            Array(try right.takeBytes(right.remaining)), file: file, line: line)
+    }
+
     private func roundTrip(_ old: IncrementalTree, _ previous: PagedFileIndexSnapshot,
                            _ changed: IncrementalTree, mapped: Bool = false) throws -> (IncrementalTree, EntryIdentities, EncodedDelta) {
         let changes = DeltaSegment.changes(from: old, to: changed)
         let expected = try previous.identities!.applying(changes, root: root, entries: changed.entries)
         let token = SnapshotToken(generation: previous.manifest.token.generation + 1)
         let encoded = try IdentityDelta.encode(changes, previous: previous, identities: expected, token: token)
+        let original = try IdentityDeltaArrayReference.encode(changes, previous: previous, identities: expected, token: token)
+        try assertEquivalentEncoding(encoded, original)
+        let borrowed = DeltaSegment.batch(in: changed, paths: Set(changes.map { root + "/" + $0.relativePath }))
+        let borrowedWire = try IdentityDelta.encode(borrowed, previous: previous, identities: expected, token: token)
+        try assertEquivalentEncoding(borrowedWire, original)
+        let coordinates = try CoordinateDeltaBatch(from: old.entries, to: changed.entries)
+        let coordinateWire = try IdentityDelta.encode(coordinates, previous: previous, identities: expected, token: token)
+        try assertEquivalentEncoding(coordinateWire, original)
+        let reconciledWire = try IdentityDelta.encode(ReconciliationDeltaBatch.coordinates(coordinates),
+            previous: previous, identities: expected, token: token)
+        try assertEquivalentEncoding(reconciledWire, original)
         let h = IdentityDeltaHeader(parent: previous.manifest.token, token: token, session: expected.session,
             priorNextID: previous.identities!.nextID, nextID: expected.nextID)
         let ref = reference(encoded.data, header: h, operations: encoded.operations, count: changed.entries.count)
@@ -121,9 +159,53 @@ final class IdentityDeltaTests: XCTestCase {
             XCTAssertTrue(bytes.isMapped)
             try IdentityDelta.apply(bytes, reference: ref, to: &actual, identities: &ids)
         } else { try IdentityDelta.apply(encoded.data, reference: ref, to: &actual, identities: &ids) }
+        var originalTree = old, originalIDs = previous.identities!
+        try IdentityDeltaArrayReference.apply(encoded.data, reference: ref, to: &originalTree, identities: &originalIDs)
+        try assertSame(originalTree, originalIDs, changed, expected)
         try assertSame(actual, ids, changed, expected)
         XCTAssertEqual(ids.token, token)
         return (actual, ids, encoded)
+    }
+
+
+    /// Forwarding the proof is insufficient when a wrapper can reorder or
+    /// substitute the batch's actual path and record accessors.
+    private struct ForwardedProofBatch: DeltaBatch {
+        let base: CoordinateDeltaBatch
+        var startIndex: Int { base.startIndex }
+        var endIndex: Int { base.endIndex }
+        subscript(index: Int) -> DeltaChange { base[base.endIndex - 1 - index] }
+        func verifiedLocalNodes(before: EntryTable, after: EntryTable) -> VerifiedLocalNodes? {
+            base.verifiedLocalNodes(before: before, after: after)
+        }
+    }
+    func testEncodingCoordinateProofRequiresConcreteBatchAndBothExactViews() throws {
+        let (old, snapshot) = try fixture([("old", entry(1, directory: true)), ("old/é-中文", entry(2))])
+        var changed = old
+        try changed.entries.moveSubtree(from: root + "/old", to: root + "/new")
+        let batch = try CoordinateDeltaBatch(from: old.entries, to: changed.entries)
+        let prior = try XCTUnwrap(snapshot.identities)
+        let ids = try prior.applying(batch, root: root, entries: changed.entries)
+        XCTAssertNotNil(IdentityDelta.verifiedEncodingNodes(batch, previous: prior, identities: ids, root: root))
+        XCTAssertNotNil(IdentityDelta.verifiedEncodingNodes(ReconciliationDeltaBatch.coordinates(batch),
+            previous: prior, identities: ids, root: root))
+        let forwarded = ForwardedProofBatch(base: batch)
+        XCTAssertNotNil(forwarded.verifiedLocalNodes(before: old.entries, after: changed.entries))
+        XCTAssertNil(IdentityDelta.verifiedEncodingNodes(forwarded, previous: prior, identities: ids, root: root))
+        XCTAssertNil(IdentityDelta.verifiedEncodingNodes(batch, previous: prior, identities: ids, root: "/other"))
+        var later = changed.entries
+        later[root + "/new/é-中文"] = entry(2, size: 123)
+        let stale = try ids.rebindingRecords(to: later)
+        XCTAssertNil(IdentityDelta.verifiedEncodingNodes(batch, previous: prior, identities: stale, root: root))
+        var older = old.entries
+        older[root + "/old/é-中文"] = entry(2, size: 321)
+        let foreignBefore = try prior.rebindingRecords(to: older)
+        XCTAssertNil(IdentityDelta.verifiedEncodingNodes(batch, previous: foreignBefore, identities: ids, root: root))
+        let token = SnapshotToken(generation: snapshot.manifest.token.generation + 1)
+        let encoded = try IdentityDelta.encode(batch, previous: snapshot, identities: ids, token: token)
+        let fallback = try IdentityDelta.encode(forwarded, previous: snapshot, identities: ids, token: token)
+        try assertEquivalentEncoding(encoded, fallback)
+        XCTAssertEqual(encoded.moves, 1)
     }
 
     func testMetadataAndFullObservationsRoundTripFromRealMapping() throws {
@@ -213,6 +295,9 @@ final class IdentityDeltaTests: XCTestCase {
                 to: &replay, identities: &restoredIDs)
             try assertSame(replay, restoredIDs, changed, ids)
         }
+        let coordinateBatch = try CoordinateDeltaBatch(from: old.entries, to: changed.entries)
+        try verify(coordinateBatch)
+        try verify(ReconciliationDeltaBatch.coordinates(coordinateBatch))
         // Every original record takes ordinal zero once, including tombstones.
         for offset in changes.indices {
             let rotated = Array(changes[offset...]) + Array(changes[..<offset])
@@ -383,5 +468,383 @@ final class IdentityDeltaTests: XCTestCase {
         try assertRejects(wire(h, operations: [upsert("a", stable, badBirth)]), header: h, operations: 1, count: 1, tree: old, identities: ids)
         var checksum = try wire(h, operations: [upsert("a", stable, entry(1, size: 99))]); checksum[8] ^= 1
         try assertRejects(checksum, header: h, operations: 1, count: 1, tree: old, identities: ids)
+    }
+}
+
+extension IdentityDeltaTests {
+    func testManyDisjointUnicodeMovesMatchArrayEncoderAndOriginalReplay() throws {
+        let count = 768
+        func name(_ index: Int) -> String {
+            switch index % 4 {
+            case 0: return "dir-\(index)"
+            case 1: return "é-\(index)"
+            case 2: return "\u{301}start-\(index)"
+            default: return "报告😀-\(index)"
+            }
+        }
+        var records: [(String, TreeEntry)] = [("outside", entry(999999))]
+        for index in 0..<count {
+            let folder = name(index), first = UInt64(index * 3 + 1)
+            records.append((folder, entry(first, directory: true)))
+            records.append((folder + "/leaf", entry(first + 1)))
+            records.append((folder + "/remove-me", entry(first + 2)))
+        }
+        let (old, previous) = try fixture(records)
+        var changed = old
+        for index in 0..<count {
+            let source = root + "/" + name(index), destination = root + "/__moved-\(index)"
+            try changed.entries.moveSubtree(from: source, to: destination)
+            if index % 11 == 0 { changed.entries[destination + "/remove-me"] = nil }
+            if index % 7 == 0 {
+                changed.entries[destination + "/leaf"] = entry(UInt64(index * 3 + 2), size: UInt64(100 + index))
+            }
+        }
+        let (_, _, encoded) = try roundTrip(old, previous, changed, mapped: true)
+        XCTAssertEqual(encoded.moves, count)
+        XCTAssertGreaterThan(encoded.operations, count)
+    }
+
+    private func verifyOrderedWire(_ changes: some DeltaBatch, old: IncrementalTree,
+                                   previous: PagedFileIndexSnapshot, changed: IncrementalTree,
+                                   expected: EntryIdentities, token: SnapshotToken,
+                                   referenceWire: EncodedDelta) throws {
+        let originalEncode = try IdentityDelta.encode(changes, previous: previous, identities: expected, token: token)
+        try assertEquivalentEncoding(originalEncode, referenceWire)
+        var work: IdentityDelta.EncodingWork?
+        let decision = try IdentityDelta.encodeOrCompact(changes, previous: previous, identities: expected,
+            token: token, compactWhen: { _ in false }, inspect: { work = $0 })
+        guard case let .delta(encoded) = decision else { return XCTFail("forced delta unexpectedly compacted") }
+        try assertEquivalentEncoding(encoded, referenceWire)
+        let streams = try IdentityDeltaEdits(changes, root: root).streamsOriginalPaths
+        let shouldCount = changes.count >= 4096 &&
+            CanonicalTreeMappedSource.hasStructuralChanges(changes, before: previous.identities!.entryTable,
+                after: expected.entryTable, root: root) && streams
+        XCTAssertEqual(work?.countedDecision, shouldCount)
+        XCTAssertEqual(work?.ordinaryValidations, encoded.operations - encoded.moves)
+        XCTAssertEqual(work?.plans, 1); XCTAssertEqual(work?.headerEncodings, 1)
+        XCTAssertEqual(work?.payloads, 1); XCTAssertEqual(work?.checksums, 1)
+        let compact = try IdentityDelta.encodeOrCompact(changes, previous: previous, identities: expected,
+            token: token, compactWhen: { _ in true }, inspect: { work = $0 })
+        guard case let .compaction(bytes, operations, moves) = compact else { return XCTFail("forced policy ignored") }
+        XCTAssertEqual(bytes, referenceWire.data.count)
+        XCTAssertEqual(operations, referenceWire.operations); XCTAssertEqual(moves, referenceWire.moves)
+        XCTAssertEqual(work?.countedDecision, shouldCount)
+        XCTAssertEqual(work?.ordinaryValidations, operations - moves)
+        XCTAssertEqual(work?.payloads, shouldCount ? 0 : 1)
+        XCTAssertEqual(work?.checksums, shouldCount ? 0 : 1)
+        let h = IdentityDeltaHeader(parent: previous.manifest.token, token: token, session: expected.session,
+            priorNextID: previous.identities!.nextID, nextID: expected.nextID)
+        let ref = reference(encoded.data, header: h, operations: encoded.operations, count: changed.entries.count)
+        var actual = old, ids = previous.identities!, original = old, originalIDs = previous.identities!
+        try IdentityDelta.apply(encoded.data, reference: ref, to: &actual, identities: &ids)
+        try IdentityDeltaArrayReference.apply(encoded.data, reference: ref, to: &original, identities: &originalIDs)
+        try assertSame(actual, ids, changed, expected)
+        try assertSame(original, originalIDs, changed, expected)
+        XCTAssertEqual(ids.token, token); XCTAssertEqual(originalIDs.token, token)
+    }
+
+    func testPackedOrdinaryMixedMoveSyntheticDeletionMatchesFallbackWireAndBothReplays() throws {
+        var records: [(String, TreeEntry)] = [
+            ("foo", entry(1, directory: true)), ("foo/keep", entry(2)), ("foo/drop", entry(3)),
+            ("foo/reborn", entry(4)), ("foo.txt", entry(5)), ("foo0", entry(6))]
+        func name(_ row: Int) -> String { String(format: "data-%05d.txt", row) }
+        for row in 0..<6144 { records.append((name(row), entry(UInt64(100 + row)))) }
+        let (old, previous) = try fixture(records)
+        var changed = old
+        try changed.entries.moveSubtree(from: root + "/foo", to: root + "/报告😀")
+        changed.entries[root + "/报告😀/drop"] = nil // synthesized deletion after compressed move
+        changed.entries[root + "/报告😀/reborn"] = entry(4, birth: 999)
+        changed.entries[root + "/报告😀/added"] = entry(90000, observed: false)
+        for row in 0..<2048 {
+            changed.entries[root + "/" + name(row)] = nil
+            changed.entries[root + "/" + name(2048 + row)] = entry(UInt64(2148 + row), size: UInt64(row + 50))
+            changed.entries[root + "/new-" + name(row)] = entry(UInt64(100000 + row), generation: 9)
+        }
+        let array = DeltaSegment.changes(from: old, to: changed)
+        let expected = try previous.identities!.applying(array, root: root, entries: changed.entries)
+        let token = SnapshotToken(generation: previous.manifest.token.generation + 1)
+        let referenceWire = try IdentityDeltaArrayReference.encode(array, previous: previous, identities: expected, token: token)
+        XCTAssertGreaterThanOrEqual(array.count, 4096)
+        XCTAssertEqual(referenceWire.moves, 1)
+        // 6144 ordinary edits plus synthetic drop, reborn and added remain;
+        // this cannot pass by compressing every ordinary edit away.
+        XCTAssertEqual(referenceWire.operations, 6148)
+        let coordinates = try CoordinateDeltaBatch(from: old.entries, to: changed.entries)
+        let reconciled = ReconciliationDeltaBatch.coordinates(coordinates)
+        let fullPaths = array.map { root + "/" + $0.relativePath }
+        let referenced = ReferencedDeltaBatch(sortedFullPaths: fullPaths, entries: changed.entries)
+        let unordered = ReferencedDeltaBatch(sortedFullPaths: Array(fullPaths.reversed()), entries: changed.entries)
+        let unknown = ForwardedProofBatch(base: coordinates)
+        XCTAssertTrue(try IdentityDeltaEdits(coordinates, root: root).streamsOriginalPaths)
+        XCTAssertTrue(try IdentityDeltaEdits(reconciled, root: root).streamsOriginalPaths)
+        XCTAssertTrue(try IdentityDeltaEdits(referenced, root: root).streamsOriginalPaths)
+        XCTAssertFalse(try IdentityDeltaEdits(unordered, root: root).streamsOriginalPaths)
+        XCTAssertFalse(try IdentityDeltaEdits(unknown, root: root).streamsOriginalPaths)
+        try verifyOrderedWire(coordinates, old: old, previous: previous, changed: changed,
+            expected: expected, token: token, referenceWire: referenceWire)
+        try verifyOrderedWire(reconciled, old: old, previous: previous, changed: changed,
+            expected: expected, token: token, referenceWire: referenceWire)
+        try verifyOrderedWire(referenced, old: old, previous: previous, changed: changed,
+            expected: expected, token: token, referenceWire: referenceWire)
+        try verifyOrderedWire(unordered, old: old, previous: previous, changed: changed,
+            expected: expected, token: token, referenceWire: referenceWire)
+        try verifyOrderedWire(unknown, old: old, previous: previous, changed: changed,
+            expected: expected, token: token, referenceWire: referenceWire)
+        // The source view and stable selection survive every candidate replay.
+        XCTAssertTrue(observedEqual(previous.entry(atPath: root + "/foo/drop"), entry(3)))
+        XCTAssertEqual(previous.path(for: previous.identities!.identity(at: root + "/foo/drop")!), root + "/foo/drop")
+        XCTAssertNil(previous.entry(atPath: root + "/报告😀"))
+    }
+
+    func testPackedCanonicalAliasPathFallbackRetainsReferenceBytesObservationsAndIDs() throws {
+        var records: [(String, TreeEntry)] = [("é.txt", entry(10000))]
+        for row in 0..<4096 { records.append((String(format: "data-%05d", row), entry(UInt64(row + 1)))) }
+        let (old, previous) = try fixture(records)
+        var changed = old
+        changed.entries[root + "/é.txt"] = nil
+        changed.entries[root + "/e\u{301}.txt"] = entry(10001, birth: 500)
+        for row in 0..<4096 {
+            changed.entries[root + "/" + String(format: "data-%05d", row)] = entry(UInt64(row + 1), size: 800)
+        }
+        let touched = Set(old.entries.keys).union(changed.entries.keys)
+        let array = DeltaSegment.reconciliationChanges(from: old, to: changed, touching: touched)
+        let coordinates = try CoordinateDeltaBatch(from: old.entries, to: changed.entries)
+        XCTAssertTrue(coordinates.usesPathFallback)
+        XCTAssertEqual(coordinates.count, 4097)
+        XCTAssertTrue(try IdentityDeltaEdits(coordinates, root: root).streamsOriginalPaths)
+        XCTAssertNil(IdentityDelta.verifiedEncodingNodes(coordinates, previous: previous.identities!,
+            identities: previous.identities!, root: root), "sorted path proof cannot authorize coordinate identity proof")
+        let expected = try previous.identities!.applying(array, root: root, entries: changed.entries)
+        let token = SnapshotToken(generation: previous.manifest.token.generation + 1)
+        let referenceWire = try IdentityDeltaArrayReference.encode(array, previous: previous, identities: expected, token: token)
+        let referenced = ReferencedDeltaBatch(sortedFullPaths: array.map { root + "/" + $0.relativePath }, entries: changed.entries)
+        let pathReconciled = ReconciliationDeltaBatch.paths(referenced)
+        XCTAssertTrue(try IdentityDeltaEdits(pathReconciled, root: root).streamsOriginalPaths)
+        try verifyOrderedWire(coordinates, old: old, previous: previous, changed: changed,
+            expected: expected, token: token, referenceWire: referenceWire)
+        try verifyOrderedWire(ReconciliationDeltaBatch.coordinates(coordinates), old: old,
+            previous: previous, changed: changed, expected: expected, token: token, referenceWire: referenceWire)
+        try verifyOrderedWire(pathReconciled, old: old, previous: previous, changed: changed,
+            expected: expected, token: token, referenceWire: referenceWire)
+    }
+}
+
+extension IdentityDeltaTests {
+    private func countingFixture() throws -> (IncrementalTree, PagedFileIndexSnapshot, IncrementalTree) {
+        var records: [(String, TreeEntry)] = [("move", entry(90001, directory: true)),
+            ("move/keep", entry(90002)), ("move/drop", entry(90003)),
+            ("zz-delete", entry(90004)), ("zz-upsert", entry(90005))]
+        for row in 0..<4096 {
+            records.append((String(format: "row-%05d", row), entry(UInt64(row + 1), observed: row % 3 != 0)))
+        }
+        let (old, previous) = try fixture(records)
+        var changed = old
+        try changed.entries.moveSubtree(from: root + "/move", to: root + "/renamed")
+        changed.entries[root + "/renamed/drop"] = nil
+        changed.entries[root + "/zz-delete"] = nil
+        changed.entries[root + "/zz-upsert"] = entry(90005, size: 999)
+        for row in 0..<4096 {
+            changed.entries[root + "/" + String(format: "row-%05d", row)] =
+                entry(UInt64(row + 1), size: UInt64(500 + row), observed: row % 3 != 0)
+        }
+        return (old, previous, changed)
+    }
+    private func budgetManifest(_ previous: PagedFileIndexSnapshot, remaining: Int, accumulated: Int) -> IndexManifest {
+        let old = previous.manifest
+        let prior = accumulated == 0 ? [] : [DeltaReference(file: "prior.emdelta", bytes: accumulated,
+            parent: old.token, token: old.token, changeCount: 0, entryCount: old.entryCount)]
+        return IndexManifest(formatVersion: 6, token: old.token, root: old.root, startedAt: old.startedAt,
+            completedAt: old.completedAt, entryCount: old.entryCount, coverage: old.coverage,
+            segment: old.segment, segmentBytes: (remaining + accumulated) * 4,
+            normalization: old.normalization, deltas: prior)
+    }
+    func testCountedMixedDecisionUsesExactStrictBudgetWithAndWithoutPriorBytes() throws {
+        let (old, previous, changed) = try countingFixture()
+        let array = DeltaSegment.changes(from: old, to: changed)
+        let coordinates = try CoordinateDeltaBatch(from: old.entries, to: changed.entries)
+        let ids = try previous.identities!.applying(array, root: root, entries: changed.entries)
+        let token = SnapshotToken(generation: previous.manifest.token.generation + 1)
+        let referenceWire = try IdentityDeltaArrayReference.encode(array, previous: previous, identities: ids, token: token)
+        XCTAssertGreaterThan(referenceWire.data.count, 65_536)
+        XCTAssertEqual(referenceWire.moves, 1)
+        XCTAssertGreaterThan(referenceWire.operations, 4096)
+        // The same actual payload sits one byte above, exactly at, or one byte
+        // below the remaining budget. CompactionPolicy's comparison stays >.
+        for accumulated in [0, 100003] {
+            for offset in [-1, 0, 1] {
+                let manifest = budgetManifest(previous, remaining: referenceWire.data.count + offset, accumulated: accumulated)
+                var policyCalls = 0, seenSize: Int?, work: IdentityDelta.EncodingWork?
+                let decision = try IdentityDelta.encodeOrCompact(coordinates, previous: previous, identities: ids,
+                    token: token, compactWhen: { bytes in
+                        policyCalls += 1; seenSize = bytes
+                        return CompactionPolicy.requiresCompaction(manifest, adding: bytes)
+                    }, inspect: { work = $0 })
+                XCTAssertEqual(policyCalls, 1); XCTAssertEqual(seenSize, referenceWire.data.count)
+                XCTAssertEqual(work?.countedDecision, true)
+                XCTAssertEqual(work?.ordinaryValidations, referenceWire.operations - referenceWire.moves)
+                XCTAssertEqual(work?.plans, 1); XCTAssertEqual(work?.headerEncodings, 1)
+                XCTAssertEqual(work?.payloads, offset < 0 ? 0 : 1)
+                XCTAssertEqual(work?.checksums, offset < 0 ? 0 : 1)
+                switch decision {
+                case let .compaction(bytes, operations, moves):
+                    XCTAssertEqual(offset, -1); XCTAssertEqual(bytes, referenceWire.data.count)
+                    XCTAssertEqual(operations, referenceWire.operations); XCTAssertEqual(moves, referenceWire.moves)
+                case let .delta(encoded):
+                    XCTAssertGreaterThanOrEqual(offset, 0)
+                    try assertEquivalentEncoding(encoded, referenceWire)
+                    var replay = old, replayIDs = previous.identities!
+                    let h = header(previous.identities!, nextID: ids.nextID)
+                    let actualHeader = IdentityDeltaHeader(parent: h.parent, token: token, session: h.session,
+                        priorNextID: h.priorNextID, nextID: h.nextID)
+                    try IdentityDelta.apply(encoded.data, reference: reference(encoded.data, header: actualHeader,
+                        operations: encoded.operations, count: changed.entries.count), to: &replay, identities: &replayIDs)
+                    try assertSame(replay, replayIDs, changed, ids)
+                }
+            }
+        }
+        // A preserved pre-update identity still resolves in the captured view.
+        let oldID = try XCTUnwrap(previous.identities!.identity(at: root + "/move/drop"))
+        XCTAssertEqual(previous.path(for: oldID).map { Data($0.utf8) }, Data((root + "/move/drop").utf8))
+        XCTAssertTrue(observedEqual(previous.entry(atPath: root + "/zz-upsert"), entry(90005)))
+    }
+    func testCountedCompactionRejectsUnboundLastUpsertAndDeletionAfterPolicySelected() throws {
+        let (old, previous, changed) = try countingFixture()
+        let array = DeltaSegment.changes(from: old, to: changed)
+        let coordinates = try CoordinateDeltaBatch(from: old.entries, to: changed.entries)
+        let ids = try previous.identities!.applying(array, root: root, entries: changed.entries)
+        let token = SnapshotToken(generation: previous.manifest.token.generation + 1)
+        XCTAssertEqual(Data(coordinates.fullPath(at: coordinates.count - 1, root: root).utf8), Data((root + "/zz-upsert").utf8))
+        var missingUpsert = ids
+        let finalLocal = try XCTUnwrap(changed.entries.localNode(at: root + "/zz-upsert"))
+        try missingUpsert.replayUnbind(local: finalLocal, expectedStable: try XCTUnwrap(ids.replayStable(at: finalLocal)))
+        var policyCalls = 0, completed = false
+        XCTAssertThrowsError(try IdentityDelta.encodeOrCompact(coordinates, previous: previous, identities: missingUpsert,
+            token: token, compactWhen: { bytes in
+                XCTAssertGreaterThan(bytes, 65_536); policyCalls += 1; return true
+            }, inspect: { _ in completed = true })) { error in
+                guard let typedError = error as? SearchError, case let .invalidRequest(actualReason) = typedError else {
+                    return XCTFail("Expected SearchError.invalidRequest; received \(String(describing: error))")
+                }
+                XCTAssertEqual(actualReason, "Index error: unbound encoded identity upsert. Rebuild with the index command if needed.")
+            }
+        XCTAssertEqual(policyCalls, 1); XCTAssertFalse(completed)
+        XCTAssertEqual(ids.identity(at: root + "/zz-upsert"), previous.identities!.identity(at: root + "/zz-upsert"))
+        // Previous bindings can be invalid independently of the immutable entry
+        // coordinates. A late deletion must not disappear behind a size decision.
+        var missingDelete = previous.identities!
+        let removedLocal = try XCTUnwrap(old.entries.localNode(at: root + "/zz-delete"))
+        try missingDelete.replayUnbind(local: removedLocal, expectedStable: try XCTUnwrap(missingDelete.replayStable(at: removedLocal)))
+        let badPrevious = snapshot(old, pages: previous.pages, identities: missingDelete, token: previous.manifest.token)
+        policyCalls = 0; completed = false
+        XCTAssertThrowsError(try IdentityDelta.encodeOrCompact(coordinates, previous: badPrevious, identities: ids,
+            token: token, compactWhen: { _ in policyCalls += 1; return true }, inspect: { _ in completed = true })) { error in
+                guard let typedError = error as? SearchError, case let .invalidRequest(actualReason) = typedError else {
+                    return XCTFail("Expected SearchError.invalidRequest; received \(String(describing: error))")
+                }
+                XCTAssertEqual(actualReason, "Index error: unbound encoded identity deletion. Rebuild with the index command if needed.")
+            }
+        XCTAssertEqual(policyCalls, 1); XCTAssertFalse(completed)
+        XCTAssertNotNil(previous.identities!.identity(at: root + "/zz-delete"))
+    }
+    func testCountedLargeCompressedMoveKeepsSmallWireAndValidatesNoInventedOrdinaryRows() throws {
+        var records: [(String, TreeEntry)] = [("move", entry(90000, directory: true))]
+        for row in 0..<4096 { records.append((String(format: "move/child-%05d", row), entry(UInt64(row + 1)))) }
+        let (old, previous) = try fixture(records)
+        var changed = old
+        try changed.entries.moveSubtree(from: root + "/move", to: root + "/renamed")
+        let array = DeltaSegment.changes(from: old, to: changed)
+        let coordinates = try CoordinateDeltaBatch(from: old.entries, to: changed.entries)
+        let ids = try previous.identities!.applying(array, root: root, entries: changed.entries)
+        let token = SnapshotToken(generation: previous.manifest.token.generation + 1)
+        let referenceWire = try IdentityDeltaArrayReference.encode(array, previous: previous, identities: ids, token: token)
+        XCTAssertEqual(coordinates.count, 8194)
+        XCTAssertNil(IdentityDelta.uncompressedByteLowerBound(coordinates))
+        XCTAssertEqual(referenceWire.operations, 1); XCTAssertEqual(referenceWire.moves, 1)
+        XCTAssertLessThan(referenceWire.data.count, 65_536)
+        var work: IdentityDelta.EncodingWork?, policyCalls = 0
+        let decision = try IdentityDelta.encodeOrCompact(coordinates, previous: previous, identities: ids,
+            token: token, compactWhen: { bytes in
+                policyCalls += 1; XCTAssertEqual(bytes, referenceWire.data.count)
+                return CompactionPolicy.requiresCompaction(previous.manifest, adding: bytes)
+            }, inspect: { work = $0 })
+        guard case let .delta(encoded) = decision else { return XCTFail("pre-compression input bytes must not trigger compaction") }
+        XCTAssertEqual(policyCalls, 1); XCTAssertEqual(work?.countedDecision, true)
+        XCTAssertEqual(work?.ordinaryValidations, 0); XCTAssertEqual(work?.payloads, 1); XCTAssertEqual(work?.checksums, 1)
+        try assertEquivalentEncoding(encoded, referenceWire)
+        try verifyOrderedWire(coordinates, old: old, previous: previous, changed: changed,
+            expected: ids, token: token, referenceWire: referenceWire)
+        // Existing segment-count and packed-transaction ceilings still override
+        // a tiny wire size; the new decision must use the original policy.
+        var hardSegments = budgetManifest(previous, remaining: 100000, accumulated: 0)
+        let segment = DeltaReference(file: "prior.emdelta", bytes: 0, parent: previous.manifest.token,
+            token: previous.manifest.token, changeCount: 0, entryCount: old.entries.count)
+        hardSegments.deltas = [DeltaReference](repeating: segment,
+            count: CompactionPolicy.segmentLimit(baseBytes: hardSegments.segmentBytes))
+        var hardTransactions = budgetManifest(previous, remaining: 2_000_000, accumulated: 0)
+        var packed = segment; packed.transactions = DeltaPack.transactionLimit
+        hardTransactions.deltas = [packed]
+        XCTAssertTrue(CompactionPolicy.packsDeltas(hardTransactions))
+        for manifest in [hardSegments, hardTransactions] {
+            let decision = try IdentityDelta.encodeOrCompact(coordinates, previous: previous, identities: ids,
+                token: token, compactWhen: { CompactionPolicy.requiresCompaction(manifest, adding: $0) },
+                inspect: { work = $0 })
+            guard case let .compaction(bytes, operations, moves) = decision else { return XCTFail("hard limit ignored") }
+            XCTAssertEqual(bytes, referenceWire.data.count); XCTAssertEqual(operations, 1); XCTAssertEqual(moves, 1)
+            XCTAssertEqual(work?.ordinaryValidations, 0); XCTAssertEqual(work?.payloads, 0); XCTAssertEqual(work?.checksums, 0)
+        }
+    }
+    func testCountedAPILeavesSmallAndRecordOnlyBatchesOnExistingPayloadFallback() throws {
+        var records: [(String, TreeEntry)] = []
+        for row in 0..<4096 { records.append((String(format: "row-%05d", row), entry(UInt64(row + 1)))) }
+        let (old, previous) = try fixture(records)
+        for count in [1, 4096] {
+            var changed = old
+            for row in 0..<count {
+                changed.entries[root + "/" + String(format: "row-%05d", row)] = entry(UInt64(row + 1), size: 800)
+            }
+            let coordinates = try CoordinateDeltaBatch(from: old.entries, to: changed.entries)
+            let array = DeltaSegment.changes(from: old, to: changed)
+            let ids = try previous.identities!.applying(array, root: root, entries: changed.entries)
+            let token = SnapshotToken(generation: previous.manifest.token.generation + 1)
+            let exact = try IdentityDeltaArrayReference.encode(array, previous: previous, identities: ids, token: token)
+            var work: IdentityDelta.EncodingWork?
+            let decision = try IdentityDelta.encodeOrCompact(coordinates, previous: previous, identities: ids,
+                token: token, compactWhen: { _ in true }, inspect: { work = $0 })
+            guard case let .compaction(bytes, operations, moves) = decision else { return XCTFail("fallback must still apply the policy") }
+            XCTAssertEqual(bytes, exact.data.count); XCTAssertEqual(operations, exact.operations); XCTAssertEqual(moves, exact.moves)
+            XCTAssertEqual(work?.countedDecision, false); XCTAssertEqual(work?.payloads, 1); XCTAssertEqual(work?.checksums, 1)
+            XCTAssertEqual(work?.ordinaryValidations, count)
+        }
+    }
+}
+
+extension IdentityDeltaTests {
+    func testCountedAPIObservationMismatchAtLateSuffixFallsBackAndStillThrowsBeforePolicy() throws {
+        let (old, previous, changed) = try countingFixture()
+        let array = DeltaSegment.changes(from: old, to: changed)
+        let coordinates = try CoordinateDeltaBatch(from: old.entries, to: changed.entries)
+        let ids = try previous.identities!.applying(array, root: root, entries: changed.entries)
+        let token = SnapshotToken(generation: previous.manifest.token.generation + 1)
+        // Mismatched observations cannot be forged through a verified concrete
+        // view: replacing its record view invalidates the proof and must use the
+        // old encoder route, where the late observation check still applies.
+        for absent in [false, true] {
+            var wrongView = changed.entries
+            wrongView[root + "/zz-upsert"] = entry(90005, size: 999, birth: 888, observed: !absent)
+            let wrongIDs = try ids.rebindingRecords(to: wrongView)
+            XCTAssertNil(IdentityDelta.verifiedEncodingNodes(coordinates, previous: previous.identities!,
+                identities: wrongIDs, root: root))
+            var policyCalls = 0, completed = false
+            XCTAssertThrowsError(try IdentityDelta.encodeOrCompact(coordinates, previous: previous, identities: wrongIDs,
+                token: token, compactWhen: { _ in policyCalls += 1; return true }, inspect: { _ in completed = true })) { error in
+                    guard let typedError = error as? SearchError, case let .invalidRequest(actualReason) = typedError else {
+                        return XCTFail("Expected SearchError.invalidRequest; received \(String(describing: error))")
+                    }
+                    XCTAssertEqual(actualReason, "Index error: unbound encoded identity upsert. Rebuild with the index command if needed.")
+                }
+            XCTAssertEqual(policyCalls, 0); XCTAssertFalse(completed)
+            XCTAssertThrowsError(try IdentityDelta.encode(coordinates, previous: previous, identities: wrongIDs, token: token))
+        }
+        XCTAssertEqual(ids.identity(at: root + "/zz-upsert"), previous.identities!.identity(at: root + "/zz-upsert"))
     }
 }

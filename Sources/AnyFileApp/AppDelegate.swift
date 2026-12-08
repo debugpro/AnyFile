@@ -1,6 +1,6 @@
 import AppKit
-import FileIndex
-import SearchCore
+import AnyFileRuntime
+import AnyFileProtocol
 import ServiceManagement
 
 private final class ResultsTable: NSTableView {
@@ -176,7 +176,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSe
         scroll.borderType = .bezelBorder
         table.delegate = self; table.dataSource = self
         table.rowHeight = 30
-        table.usesAlternatingRowBackgroundColors = true
+        // Color reused visible rows instead of the document-wide alternating
+        // background, whose rasterization stalls rapid result replacement.
+        table.usesAlternatingRowBackgroundColors = false
         table.allowsMultipleSelection = false
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         table.target = self; table.doubleAction = #selector(openSelected)
@@ -535,6 +537,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSe
         chooseButton.isEnabled = true; diskButton.isEnabled = true
         emptyLabel.stringValue = "Your index is unavailable. Open Index Details for help."; emptyLabel.isHidden = false
         browser.invalidate(); updateActions()
+    }
+
+    func tableView(_ tableView: NSTableView, didAdd rowView: NSTableRowView, forRow row: Int) {
+        guard row >= 0 else { return }
+        let colors = NSColor.alternatingContentBackgroundColors
+        rowView.backgroundColor = colors[row % colors.count]
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { browser.total }

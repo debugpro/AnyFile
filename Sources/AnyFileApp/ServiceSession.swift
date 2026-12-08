@@ -1,65 +1,11 @@
 import Foundation
 import Darwin
-import FileIndex
-import SearchCore
-
-struct AppOptions {
-    var root: String?
-    var directory: String?
-    var query = ""
-    var restore = true
-    var service = false
-    var backgroundAgent = false
-    var parent: Int32?
-    var limit = 20_000_000
-    var reconcile = false
-
-    init(_ arguments: [String]) throws {
-        var i = 0
-        while i < arguments.count {
-            let key = arguments[i]
-            if key.hasPrefix("-psn_") { i += 1; continue }
-            if key == "--index-service" { service = true; i += 1; continue }
-            if key == "--background-agent" { backgroundAgent = true; i += 1; continue }
-            if key == "--no-restore" { restore = false; i += 1; continue }
-            if key == "--reconcile" { reconcile = true; i += 1; continue }
-            guard ["--root", "--db", "--query", "--parent-pid", "--limit"].contains(key), i + 1 < arguments.count else {
-                throw SearchError.invalidRequest("Unknown or incomplete option: \(key)")
-            }
-            let value = arguments[i + 1]
-            switch key {
-            case "--root": root = value
-            case "--db": directory = value
-            case "--query": query = value
-            case "--limit":
-                guard let number = Int(value), (1...20_000_000).contains(number) else { throw SearchError.invalidRequest("Invalid entry limit") }
-                limit = number
-            default:
-                guard let pid = Int32(value), pid > 1 else { throw SearchError.invalidRequest("Invalid parent PID") }
-                parent = pid
-            }
-            i += 2
-        }
-        guard !(service && backgroundAgent), !backgroundAgent || parent == nil else {
-            throw SearchError.invalidRequest("Conflicting service modes")
-        }
-    }
-}
+import AnyFileProtocol
+import AnyFileRuntime
 
 func runIndexService(_ options: AppOptions) throws {
-    guard let root = options.root, let directory = options.directory, let parent = options.parent,
-          getppid() == parent else { throw SearchError.invalidRequest("The index service requires its owning app") }
-    // Also covers an app crash or SIGKILL. Register before opening the index, then recheck
-    // to close the race between the initial parent check and source activation.
-    let owner = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: .global(qos: .utility))
-    owner.setEventHandler { kill(getpid(), SIGTERM) }
-    owner.resume()
-    defer { owner.cancel() }
-    guard getppid() == parent else { return }
-    let index = try ResidentIndex(store: PersistentIndexStore(directory: URL(fileURLWithPath: directory)), root: root,
-        limit: options.limit, reconcileSeconds: root == "/" ? 3600 : 300, backgroundStartup: true, forceReconcile: options.reconcile)
-    defer { index.stop() }
-    try withExtendedLifetime(owner) { try serveResident(index, directory: URL(fileURLWithPath: directory)) }
+    _ = try options.serviceOwner()
+    try IndexerExecutable.forward(arguments: Array(CommandLine.arguments.dropFirst()))
 }
 
 /// Process ownership lives on the app's serial lifecycle queue. IPC uses separate queues.
@@ -83,7 +29,7 @@ final class ServiceSession {
         guard fd >= 0 else { throw SearchError.invalidRequest("Cannot open service log: \(String(cString: strerror(errno)))") }
         log = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         let process = Process(); self.process = process
-        process.executableURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
+        process.executableURL = try IndexerExecutable.locate()
         process.arguments = ["--index-service", "--root", self.root, "--db", directory.path, "--parent-pid", String(getpid()), "--limit", String(limit)]
         if reconcile { process.arguments!.append("--reconcile") }
         process.standardOutput = log

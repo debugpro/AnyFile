@@ -36,6 +36,9 @@ final class IdentityCorrelationTests: XCTestCase {
             Scenario(name: "replacement cycle", original: ["a": entry(1), "b": entry(2), "c": entry(3)],
                 changes: [("a", entry(2)), ("b", entry(3)), ("c", entry(1))],
                 preserved: ["a": "b", "b": "c", "c": "a"]),
+            Scenario(name: "same inode with a new birth observation", original: ["a": entry(1), "keep": keep],
+                changes: [("a", entry(1, birth: 11)), ("keep", changedKeep)],
+                preserved: ["keep": "keep"]),
             Scenario(name: "unreliable observations", original: ["a": entry(1, birth: 0), "b": entry(2, links: 2),
                 "c": entry(3, observed: false), "keep": entry(100, observed: false)],
                 changes: [("a", nil), ("b", nil), ("c", nil), ("x", entry(1, birth: 0)),
@@ -73,9 +76,20 @@ final class IdentityCorrelationTests: XCTestCase {
                 var rebuilt = EntryTable(root: root)
                 for name in final.keys.sorted().reversed() { rebuilt[root + "/" + name] = final[name] }
                 let replacements: [EntryTable?] = [nil, reused, rebuilt]
-                for replacement in replacements {
-                    let result = try old.applying(changes, root: root, entries: replacement)
-                    let label = "\(scenario.name), order \(orderIndex)"
+                var results = try replacements.enumerated().map { index, replacement in
+                    ("path route \(index)", try old.applying(changes, root: root, entries: replacement))
+                }
+                let coordinate = try CoordinateDeltaBatch(from: table, to: reused)
+                XCTAssertNotNil(coordinate.verifiedLocalNodes(before: old.entryTable, after: reused))
+                let direct = try old.applying(coordinate, root: root, entries: reused)
+                let pathReference = try old.applying(Array(coordinate), root: root, entries: reused)
+                for name in final.keys {
+                    XCTAssertEqual(direct.identity(at: root + "/" + name),
+                                   pathReference.identity(at: root + "/" + name), scenario.name)
+                }
+                results.append(("verified coordinate route", direct))
+                for (route, result) in results {
+                    let label = "\(scenario.name), order \(orderIndex), \(route)"
                     XCTAssertEqual(result.session, old.session, label)
                     XCTAssertEqual(result.nextID, old.nextID + UInt64(final.count - scenario.preserved.count), label)
                     var values = Set<UInt64>()

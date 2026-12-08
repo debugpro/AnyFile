@@ -86,7 +86,7 @@ final class CanonicalScanTests: XCTestCase {
             XCTAssertGreaterThan(sliced.columns.originalOffsets[0], 0)
             let scan = ScannedIndex(root: original.root, startedAt: original.startedAt,
                 completedAt: original.completedAt, coverage: original.coverage,
-                search: sliced, parents: original.parents, metadata: original.metadata)
+                search: sliced, parents: original.parents, metadata: original.metadata.materialized)
             try verify(scan)
         }
     }

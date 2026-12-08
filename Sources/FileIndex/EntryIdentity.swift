@@ -2,12 +2,8 @@ import Foundation
 import Darwin
 import SearchCore
 
-/// Durable selection identity within an index lineage, never a filesystem operation capability.
 /// `session` is retained for wire compatibility; it now identifies the persisted lineage.
-public struct StableEntryID: Hashable, Codable {
-    public let session: UUID
-    public let value: UInt64
-}
+
 
 struct ObjectObservation: Hashable, Codable {
     let device: UInt64
@@ -60,6 +56,7 @@ struct EntryIdentities {
     }
     func stableID(atLocal local: UInt64) -> UInt64? { bindingStable(atLocal: local) }
     private var bindings: IdentityBindings
+    private(set) var usedPackedMoveCorrelations = false
     /// Present for restored/replayed generations. Live updates receive their
     /// publication token later, so a pending candidate deliberately clears it.
     private(set) var token: SnapshotToken?
@@ -293,57 +290,121 @@ struct EntryIdentities {
         // Referenced batches lend their existing full paths. Array callers keep
         // the root-relative boundary API without another retained tuple array.
         let updates = changes.indices.lazy.map { (changes.fullPath(at: $0, root: root), changes.entry(at: $0)) }
-        var result = self; result.token = nil
+        var result = self; result.token = nil; result.usedPackedMoveCorrelations = false
         // Decide same-path identity once, against the original generation.
         // Count both correlation sides before allocating a table: pure creates,
         // deletes and metadata batches have no possible move intersection.
-        var assigned = [UInt64](repeating: 0, count: changes.count)
         // Four transient bytes per change replace repeated old-generation path
         // resolution in both move correlation and unbinding. Zero is the virtual
         // root, never a present indexed node; local coordinates fit UInt32.
-        var oldLocals = [UInt32](repeating: 0, count: changes.count)
-        var removedCount = 0, addedCount = 0
-        var oldLookup = entries.makePathLookup()
-        for (row, (path, entry)) in updates.enumerated() {
-            let local = oldLookup.localNode(at: path)
-            if let local { oldLocals[row] = UInt32(local) }
-            let old = local.flatMap { node(atLocal: $0) }
-            if let old, let entry, sameObject(old, entry) { assigned[row] = old.id; continue }
-            if old?.observation?.canCorrelateMove == true { removedCount += 1 }
-            if entry?.observation?.canCorrelateMove == true { addedCount += 1 }
+        let verified: VerifiedLocalNodes? = replacement.flatMap { replacement in
+            guard recoveryPathEqual(root, entries.root), recoveryPathEqual(root, replacement.root),
+                  let value = changes.verifiedLocalNodes(before: entries, after: replacement),
+                  value.count == changes.count, value.matches(before: entries, after: replacement) else { return nil }
+            return value
         }
-        func forEachRemoved(_ body: (ObjectObservation, UInt64) -> Void) {
-            for row in changes.indices where assigned[row] == 0 && oldLocals[row] != 0 {
-                guard let old = node(atLocal: UInt64(oldLocals[row])),
-                      let observation = old.observation, observation.canCorrelateMove else { continue }
-                body(observation.object, old.id)
+        // A complete verified batch can change records without changing any
+        // binding. Defer the per-change assignment arena until it is needed.
+        // A mixed batch reuses this checked prefix rather than comparing its
+        // objects a second time after the first identity-affecting change.
+        var unchangedPrefix = 0
+        if let verified, let replacement, entries.count == replacement.count,
+           entries.lineage == replacement.lineage, bindings.lineage == replacement.lineage {
+            for row in changes.indices {
+                let local = verified.before(at: row)
+                guard local != 0, local == verified.after(at: row),
+                      let old = node(atLocal: UInt64(local)), let entry = changes.entry(at: row),
+                      sameObject(old, entry) else { break }
+                unchangedPrefix += 1
+            }
+            if unchangedPrefix == changes.count {
+                result.entries = replacement
+                guard result.bindings.count == result.entries.count else {
+                    throw invalidIndex("updated identity count mismatch")
+                }
+                return result
             }
         }
-        func forEachAdded(_ body: (ObjectObservation) -> Void) {
+        var assigned = [UInt64](repeating: 0, count: changes.count)
+        var oldLocals = verified == nil ? [UInt32](repeating: 0, count: changes.count) : []
+        func oldLocal(at row: Int) -> UInt32 {
+            if let verified { return verified.before(at: row) }
+            return oldLocals[row]
+        }
+        var removedCount = 0, addedCount = 0
+        var oldLookup = entries.makePathLookup()
+        if let verified {
+            for row in changes.indices.prefix(unchangedPrefix) {
+                guard let stable = bindingStable(atLocal: UInt64(verified.before(at: row))) else {
+                    throw invalidIndex("missing unchanged identity binding")
+                }
+                assigned[row] = stable
+            }
+            for row in changes.indices.dropFirst(unchangedPrefix) {
+                let local = verified.before(at: row)
+                let old = local == 0 ? nil : node(atLocal: UInt64(local))
+                let entry = changes.entry(at: row)
+                if let old, let entry, sameObject(old, entry) { assigned[row] = old.id; continue }
+                if old?.observation?.canCorrelateMove == true { removedCount += 1 }
+                if entry?.observation?.canCorrelateMove == true { addedCount += 1 }
+            }
+        } else {
+            for (row, (path, entry)) in updates.enumerated() {
+                let local = oldLookup.localNode(at: path)
+                if let local { oldLocals[row] = UInt32(local) }
+                let old = local.flatMap { node(atLocal: $0) }
+                if let old, let entry, sameObject(old, entry) { assigned[row] = old.id; continue }
+                if old?.observation?.canCorrelateMove == true { removedCount += 1 }
+                if entry?.observation?.canCorrelateMove == true { addedCount += 1 }
+            }
+        }
+        func forEachRemoved(_ body: (ObjectObservation, UInt64, UInt32) throws -> Void) rethrows {
+            for row in changes.indices where assigned[row] == 0 && oldLocal(at: row) != 0 {
+                guard let old = node(atLocal: UInt64(oldLocal(at: row))),
+                      let observation = old.observation, observation.canCorrelateMove else { continue }
+                try body(observation.object, old.id, oldLocal(at: row))
+            }
+        }
+        func forEachAdded(_ body: (ObjectObservation, UInt32) throws -> Void) rethrows {
             for row in changes.indices where assigned[row] == 0 {
                 guard let observation = changes.entry(at: row)?.observation, observation.canCorrelateMove else { continue }
-                body(observation.object)
+                try body(observation.object, verified?.after(at: row) ?? 0)
             }
         }
         // Store only the smaller side, then count its intersection with the
         // other side. Saturation still rejects ambiguous removals/additions.
+        var packed: PackedMoveCorrelations?
+        if let replacement {
+            packed = try PackedMoveCorrelations.make(changes: changes, root: root,
+                before: entries, after: replacement, verified: verified,
+                removedCount: removedCount, addedCount: addedCount)
+        }
+        result.usedPackedMoveCorrelations = packed != nil
         var correlations: [ObjectObservation: MoveCandidates] = [:]
-        if removedCount > 0, addedCount > 0, removedCount <= addedCount {
-            forEachRemoved { object, stable in
+        if let packed {
+            if packed.storesRemoved {
+                try forEachRemoved { object, _, local in try packed.recordRemoval(object, local: local) }
+                try forEachAdded { object, local in try packed.recordAddition(object, local: local) }
+            } else {
+                try forEachAdded { object, local in try packed.recordAddition(object, local: local) }
+                try forEachRemoved { object, _, local in try packed.recordRemoval(object, local: local) }
+            }
+        } else if removedCount > 0, addedCount > 0, removedCount <= addedCount {
+            forEachRemoved { object, stable, _ in
                 var value = correlations[object, default: MoveCandidates()]
                 value.removedID = stable; value.removed = min(2, value.removed + 1)
                 correlations[object] = value
             }
-            forEachAdded { object in
+            forEachAdded { object, _ in
                 guard var value = correlations[object] else { return }
                 value.added = min(2, value.added + 1); correlations[object] = value
             }
         } else if removedCount > 0, addedCount > 0 {
-            forEachAdded { object in
+            forEachAdded { object, _ in
                 var value = correlations[object, default: MoveCandidates()]
                 value.added = min(2, value.added + 1); correlations[object] = value
             }
-            forEachRemoved { object, stable in
+            forEachRemoved { object, stable, _ in
                 guard var value = correlations[object] else { return }
                 value.removedID = stable; value.removed = min(2, value.removed + 1)
                 correlations[object] = value
@@ -354,12 +415,20 @@ struct EntryIdentities {
         for row in changes.indices where assigned[row] == 0 {
             guard let entry = changes.entry(at: row) else { continue }
             let id: UInt64
-            if let observation = entry.observation, observation.canCorrelateMove,
+            if let packed, let observation = entry.observation, observation.canCorrelateMove {
+                if let local = packed.uniqueRemovedLocal(for: observation.object) {
+                    guard let stable = bindingStable(atLocal: UInt64(local)) else {
+                        throw invalidIndex("missing correlated identity binding")
+                    }
+                    id = stable
+                } else { id = try result.allocate() }
+            } else if let observation = entry.observation, observation.canCorrelateMove,
                     let candidate = correlations[observation.object], candidate.added == 1, candidate.removed == 1 {
                 id = candidate.removedID
             } else { id = try result.allocate() }
             assigned[row] = id
         }
+        packed = nil
         correlations.removeAll(keepingCapacity: false)
         if let replacement { result.entries = replacement }
         else {
@@ -369,7 +438,24 @@ struct EntryIdentities {
         // The replacement is now immutable for the remainder of this operation.
         // Separate cursors never reuse coordinates across generations or lineages.
         var newLookup = result.entries.makePathLookup()
-        if result.entries.lineage == entries.lineage {
+        if let verified {
+            // Both immutable table views and the exact root matched before the
+            // operation. Preserve the same clear-before-bind order as the path
+            // reference, including replacements and recycled local slots.
+            for row in changes.indices {
+                let local = UInt64(verified.before(at: row))
+                if local != 0, let stable = bindingStable(atLocal: local) {
+                    if UInt64(verified.after(at: row)) == local, assigned[row] == stable { continue }
+                    try result.unbind(local: local, stable: stable)
+                }
+            }
+            for row in changes.indices where assigned[row] != 0 {
+                let stable = assigned[row], local = UInt64(verified.after(at: row))
+                guard local != 0 else { throw invalidIndex("missing updated identity path") }
+                if result.bindingStable(atLocal: local) == stable && result.bindingLocal(forStable: stable) == local { continue }
+                try result.bind(local: local, stable: stable)
+            }
+        } else if result.entries.lineage == entries.lineage {
             // Clear all changed coordinates before assigning any new ones. This
             // handles rename cycles, replacements and recycled local slots.
             for (row, (path, _)) in updates.enumerated() {

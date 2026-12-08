@@ -19,7 +19,7 @@ struct CanonicalScan {
     let paths: CanonicalPaths
     private let pathColumns: BasePathColumns
     init(_ source: ScannedIndex) throws {
-        let order = try Self.rowOrder(source)
+        let order = try Self.rowOrder(source).map(Int.init)
         var newRows = [UInt32](repeating: 0, count: order.count)
         for (new, old) in order.enumerated() { newRows[old] = UInt32(new) }
         scanned = ScannedIndex(root: source.root, startedAt: source.startedAt, completedAt: source.completedAt,
@@ -31,19 +31,21 @@ struct CanonicalScan {
             validated: ValidatedCanonicalPathColumns.validate(search: scanned.search, parents: ImmutableColumn(scanned.parents)))
         paths = CanonicalPaths(pathColumns)
     }
-    static func rowOrder(_ source: ScannedIndex) throws -> [Int] {
+    static func rowOrder(_ source: ScannedIndex) throws -> [UInt32] {
         let count = source.search.count
         guard count < Int(UInt32.max), source.parents.count == count, source.metadata.count == count,
               source.observations == nil || source.observations!.count == count else {
             throw invalidIndex("canonical scan column lengths")
         }
         var offsets = [UInt32](repeating: 0, count: count + 2)
-        for row in 0..<count {
-            let parent = source.parents[row]
-            guard parent == .max || (Int(parent) < row && source.metadata[Int(parent)].isDirectory) else {
-                throw invalidIndex("canonical scan parent order or type")
+        try source.metadata.withDirectories { isDirectory in
+            for row in 0..<count {
+                let parent = source.parents[row]
+                guard parent == .max || (Int(parent) < row && isDirectory(Int(parent))) else {
+                    throw invalidIndex("canonical scan parent order or type")
+                }
+                offsets[parent == .max ? 1 : Int(parent) + 2] += 1
             }
-            offsets[parent == .max ? 1 : Int(parent) + 2] += 1
         }
         for index in 1..<offsets.count { offsets[index] += offsets[index - 1] }
         let children: [UInt32] = {
@@ -84,7 +86,7 @@ struct CanonicalScan {
                     return result
                 }
                 struct Frame { let tasks: [UInt64]; var next = 0 }
-                var stack = [Frame(tasks: tasks(0))], order: [Int] = []
+                var stack = [Frame(tasks: tasks(0))], order: [UInt32] = []
                 order.reserveCapacity(count)
                 while !stack.isEmpty {
                     let last = stack.count - 1
@@ -92,7 +94,7 @@ struct CanonicalScan {
                     let task = stack[last].tasks[stack[last].next]
                     stack[last].next += 1
                     let row = Int(task >> 1)
-                    if task & 1 == 0 { order.append(row) }
+                    if task & 1 == 0 { order.append(UInt32(row)) }
                     else { stack.append(Frame(tasks: tasks(row + 1))) }
                 }
                 guard order.count == count else { throw invalidIndex("canonical scan missing rows") }

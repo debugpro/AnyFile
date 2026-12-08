@@ -66,7 +66,7 @@ final class BrowseReuseTests: XCTestCase {
                 XCTAssertEqual(actual.selectedRow, expected.selectedRow)
                 XCTAssertEqual(previous!.rows, priorRows, "Held predecessor must remain pageable in its original order")
                 if query.isEmpty && (sort == .size || sort == .modified) {
-                    XCTAssertNotEqual(actual.rows, Array(priorRows.reversed()), "Primary-key ties retain canonical ascending paths")
+                    XCTAssertNotEqual(Array(actual.rows), Array(priorRows.reversed()), "Primary-key ties retain canonical ascending paths")
                 }
                 for offset in stride(from: 0, to: actual.rows.count, by: 511) {
                     XCTAssertEqual(try actual.hits(offset: offset, count: 511).map(\.path),

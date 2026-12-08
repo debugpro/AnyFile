@@ -1,7 +1,7 @@
 import Foundation
 import CryptoKit
 import Darwin
-import SearchCore
+import AnyFileProtocol
 
 enum AppIndexStorage {
     static func key(for root: String) -> String {

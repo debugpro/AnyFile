@@ -7,9 +7,19 @@ public struct CompactSearchEngine: SearchEngine {
 
     public func search(_ request: SearchRequest, snapshot: IndexSnapshot,
                        cancellation: CancellationToken? = nil) throws -> ResultHandle {
+        try search(request, snapshot: snapshot, cancellation: cancellation, pattern: nil)
+    }
+    /// Complete filename matches in row order, without a ranked prefix.
+    public func search(_ pattern: FilenamePattern, snapshot: IndexSnapshot, kind: UInt8? = nil,
+                       cancellation: CancellationToken? = nil) throws -> ResultHandle {
+        try search(SearchRequest(literal: pattern.candidate, kind: kind, topK: 0), snapshot: snapshot,
+                   cancellation: cancellation, pattern: pattern)
+    }
+    func search(_ request: SearchRequest, snapshot: IndexSnapshot,
+                cancellation: CancellationToken?, pattern: FilenamePattern?) throws -> ResultHandle {
         let began=monotonicMilliseconds()
         if cancellation?.isCancelled == true { throw SearchError.cancelled }
-        let needle=Array(normalizedSearchKey(request.literal).utf8)
+        let needle=pattern?.candidateBytes ?? Array(normalizedSearchKey(request.literal).utf8)
         let size=configuration.chunkSize
         let count=(snapshot.count+size-1)/size
         let output=UnsafeMutablePointer<UnsafeMutablePointer<EMChunk>?>.allocate(capacity:max(1,count))
@@ -19,6 +29,7 @@ public struct CompactSearchEngine: SearchEngine {
             output.deinitialize(count:max(1,count));output.deallocate()
         }
         let prepared=monotonicMilliseconds()
+        FilenamePattern.withKernelPattern(pattern) { nativePattern in
         if count>0, let fragments = snapshot.fragments {
             fragments.withSearchFragments { sources in
                 snapshot.kinds.withUnsafeBufferPointer { kinds in
@@ -31,7 +42,7 @@ public struct CompactSearchEngine: SearchEngine {
                                     UInt32(chunk * size), UInt32(min(snapshot.count, (chunk + 1) * size)),
                                     query.baseAddress, query.count, request.kind.map(Int32.init) ?? -1,
                                     request.topK, configuration.kernel == .simd ? 1 : 0,
-                                    configuration.storage == .array ? 1 : 0, cancellation?.pointer)
+                                    configuration.storage == .array ? 1 : 0, cancellation?.pointer, nativePattern)
                             }
                         }
                     }
@@ -50,13 +61,14 @@ public struct CompactSearchEngine: SearchEngine {
                                         UInt32(chunk*size),UInt32(min(snapshot.count,(chunk+1)*size)),
                                         query.baseAddress,query.count,request.kind.map(Int32.init) ?? -1,
                                         request.topK,configuration.kernel == .simd ? 1:0,
-                                        configuration.storage == .array ? 1:0,cancellation?.pointer)
+                                        configuration.storage == .array ? 1:0,cancellation?.pointer,nativePattern)
                                 }
                             }
                         }
                     }
                 }
             }
+        }
         }
         let scanned=monotonicMilliseconds()
         if cancellation?.isCancelled == true { throw SearchError.cancelled }

@@ -52,8 +52,61 @@ enum IdentityDelta {
         let parent: UInt64
     }
 
+    /// Only these concrete batches own the immutable path-to-coordinate proof.
+    /// An arbitrary DeltaBatch may forward a witness while changing its paths or
+    /// ordinals, so a protocol-provided witness alone cannot authorize this route.
+    static func verifiedEncodingNodes(_ changes: some DeltaBatch, previous: EntryIdentities,
+                                      identities: EntryIdentities, root: String) -> VerifiedLocalNodes? {
+        guard recoveryPathEqual(root, previous.entryTable.root),
+              recoveryPathEqual(root, identities.entryTable.root) else { return nil }
+        let nodes: VerifiedLocalNodes?
+        if let batch = changes as? CoordinateDeltaBatch {
+            nodes = batch.verifiedLocalNodes(before: previous.entryTable, after: identities.entryTable)
+        } else if let batch = changes as? ReconciliationDeltaBatch {
+            nodes = batch.verifiedLocalNodes(before: previous.entryTable, after: identities.entryTable)
+        } else { return nil }
+        guard let nodes, nodes.count == changes.count else { return nil }
+        return nodes
+    }
+
+    enum EncodingDecision {
+        case compaction(exactBytes: Int, operations: Int, moves: Int)
+        case delta(EncodedDelta)
+    }
+    /// Constant-sized diagnostics for isolated correctness/performance harnesses.
+    /// Production passes nil; no paths or operation arrays escape planning.
+    struct EncodingWork {
+        let countedDecision: Bool
+        let plans: Int
+        let headerEncodings: Int
+        let ordinaryValidations: Int
+        let payloads: Int
+        let checksums: Int
+    }
     static func encode(_ changes: some DeltaBatch, previous: PagedFileIndexSnapshot,
                        identities: EntryIdentities, token: SnapshotToken) throws -> EncodedDelta {
+        switch try encodeDecision(changes, previous: previous, identities: identities, token: token,
+                                  compactWhen: nil, inspect: nil) {
+        case let .delta(encoded): return encoded
+        case .compaction: preconditionFailure("plain identity encoding cannot compact")
+        }
+    }
+    /// Used only by the existing deferred direct-compaction gate. Pure policy
+    /// may select a nil writer early, but every final ordinary record is still
+    /// validated before a compaction result can escape this function.
+    static func encodeOrCompact(_ changes: some DeltaBatch, previous: PagedFileIndexSnapshot,
+                               identities: EntryIdentities, token: SnapshotToken,
+                               compactWhen: (Int) -> Bool,
+                               inspect: ((EncodingWork) -> Void)? = nil) throws -> EncodingDecision {
+        try withoutActuallyEscaping(compactWhen) { policy in
+            try encodeDecision(changes, previous: previous, identities: identities, token: token,
+                               compactWhen: policy, inspect: inspect)
+        }
+    }
+    private static func encodeDecision(_ changes: some DeltaBatch, previous: PagedFileIndexSnapshot,
+                                       identities: EntryIdentities, token: SnapshotToken,
+                                       compactWhen: ((Int) -> Bool)?,
+                                       inspect: ((EncodingWork) -> Void)?) throws -> EncodingDecision {
         guard let oldIDs = previous.identities, oldIDs.session == identities.session,
               oldIDs.nextID <= identities.nextID,
               oldIDs.token == nil || oldIDs.token == previous.manifest.token else {
@@ -68,14 +121,16 @@ enum IdentityDelta {
         // Full keys share the dirty batch's existing path storage. Only emitted
         // operations need relative strings. Values borrow record ordinals; -1
         // denotes a deletion synthesized after a compressed directory move.
-        var edits: [String: Int] = [:]
+        let verified = verifiedEncodingNodes(changes, previous: oldIDs, identities: identities,
+            root: previous.manifest.root)
+        let countingCandidate = compactWhen != nil && changes.count >= 4096 && verified != nil &&
+            CanonicalTreeMappedSource.hasStructuralChanges(changes, before: oldIDs.entryTable,
+                after: identities.entryTable, root: previous.manifest.root)
+        let edits = try IdentityDeltaEdits(changes, root: previous.manifest.root, countWireBytes: countingCandidate)
+        let canCountDecision = countingCandidate && edits.streamsOriginalPaths
         func entry(for ordinal: Int) -> TreeEntry? { ordinal < 0 ? nil : changes.entry(at: ordinal) }
-        for ordinal in changes.indices {
-            guard changes.validPath(at: ordinal),
-                  edits.updateValue(ordinal, forKey: changes.fullPath(at: ordinal, root: previous.manifest.root)) == nil else {
-                throw invalidIndex("invalid or duplicate encoded identity delta path")
-            }
-        }
+        var plans = 0, headerEncodings = 0, payloads = 0, checksums = 0
+        plans += 1
         var candidates: [(source: String, destination: String)] = []
         for index in changes.indices where changes.entry(at: index)?.metadata.isDirectory == true {
             let destination = changes.fullPath(at: index, root: previous.manifest.root)
@@ -87,13 +142,10 @@ enum IdentityDelta {
             candidates.append((source, destination))
         }
         var moves: [Move] = []
+        var selectedRoots = PathPrefixIndex(), destinations = PathPrefixIndex()
         for candidate in candidates.sorted(by: { $0.source.utf8.count < $1.source.utf8.count }) {
             let source = candidate.source, destination = candidate.destination
-            let conflict = moves.contains { move in
-                [source, destination].contains { a in
-                    [move.source, move.destination].contains { b in inside(a, b) || inside(b, a) }
-                }
-            }
+            let conflict = selectedRoots.conflicts(with: source) || selectedRoots.conflicts(with: destination)
             guard !conflict else { continue }
             var complete = true, count = 0
             // A move is legal only when all previous source rows were explicitly
@@ -107,52 +159,110 @@ enum IdentityDelta {
             let oldParentID = recoveryPathEqual(destinationParent, previous.manifest.root) ? 0 : oldIDs.identity(at: destinationParent)?.value
             guard oldParentID == node.parent else { continue }
             moves.append(Move(source: source, destination: destination, stable: node.id, parent: node.parent))
+            let ordinal = moves.count - 1
+            selectedRoots.insert(source, ordinal: ordinal)
+            selectedRoots.insert(destination, ordinal: ordinal)
+            destinations.insert(destination, ordinal: ordinal)
             forEachSubtree(previous, at: source) { path, old in
-                edits.removeValue(forKey: path)
+                let deletion = edits.removeValue(forKey: path)
                 let suffix = String(decoding: path.utf8.dropFirst(source.utf8.count), as: UTF8.self)
                 let target = destination + suffix
                 if let ordinal = edits[target] {
                     // TreeEntry == intentionally ignores observations. V3 cannot:
                     // hard links or changed birth/generation can change identity
                     // even when the displayed metadata is byte-for-byte equal.
-                    if observedEqual(entry(for: ordinal), old),
-                       identities.identity(at: target) == oldIDs.identity(at: path) {
-                        edits.removeValue(forKey: target)
+                    if observedEqual(entry(for: ordinal), old) {
+                        let sameIdentity: Bool
+                        if let verified, let deletion, deletion >= 0,
+                           verified.before(at: deletion) != 0, verified.after(at: ordinal) != 0 {
+                            sameIdentity = identities.identity(atLocal: verified.after(at: ordinal), lineage: identities.lineage)
+                                == oldIDs.identity(atLocal: verified.before(at: deletion), lineage: oldIDs.lineage)
+                        } else {
+                            sameIdentity = identities.identity(at: target) == oldIDs.identity(at: path)
+                        }
+                        if sameIdentity { edits.removeValue(forKey: target) }
                     }
                 } else {
-                    edits[target] = -1
+                    edits.insertSyntheticDeletion(at: target)
                 }
             }
         }
         func oldPath(_ final: String) -> String {
+            guard let ordinal = destinations.firstAncestor(of: final) else { return final }
+            let move = moves[ordinal]
+            return move.source + String(decoding: final.utf8.dropFirst(move.destination.utf8.count), as: UTF8.self)
+        }
+        // JSON is encoded exactly once. Count the actual bytes, not a header
+        // estimate: IDs and generation widths can change its encoded length.
+        let headerBytes = try JSONEncoder().encode(header)
+        headerEncodings += 1
+        let operationCount = try IdentityDeltaWireSize.adding(moves.count, edits.count)
+        var exactBytes: Int?
+        var compact = false
+        // A pre-compression overflow may become a small legal moved subtree.
+        // Unknown tally therefore disables this optimization, not the original
+        // encoder: keep this completed plan and use actual payload bytes below.
+        let countedDecision = canCountDecision && edits.ordinaryWireByteCount != nil
+        if countedDecision {
+            let ordinaryBytes = edits.ordinaryWireByteCount!
+            var size = try IdentityDeltaWireSize.adding(56, headerBytes.count)
+            size = try IdentityDeltaWireSize.adding(size, ordinaryBytes)
             for move in moves {
-                let destination = move.destination
-                if inside(final, destination) {
-                    return move.source + String(decoding: final.utf8.dropFirst(destination.utf8.count), as: UTF8.self)
-                }
+                size = try IdentityDeltaWireSize.adding(size, 33)
+                size = try IdentityDeltaWireSize.adding(size, move.source.utf8.count - prefix.utf8.count)
+                size = try IdentityDeltaWireSize.adding(size, move.destination.utf8.count - prefix.utf8.count)
             }
-            return final
+            exactBytes = size
+            // This closure is the original pure CompactionPolicy; no durable
+            // decision is made until the complete validation visitor below.
+            compact = compactWhen!(size)
         }
-        var payload = BinaryWriter()
-        payload.bytes(try JSONEncoder().encode(header))
-        payload.integer(UInt64(moves.count + edits.count))
-        for move in moves {
-            append(.move(source: relative(move.source), destination: relative(move.destination), stable: move.stable, parent: move.parent), to: &payload)
+        // Nil means no operation Data, payload buffer, checksum, or final
+        // concatenation is allocated for an eligible compaction decision.
+        var payload: BinaryWriter?
+        if !compact { payload = BinaryWriter(); payloads += 1 }
+        if payload != nil {
+            payload!.bytes(headerBytes)
+            payload!.integer(UInt64(operationCount))
+            for move in moves {
+                append(.move(source: relative(move.source), destination: relative(move.destination),
+                             stable: move.stable, parent: move.parent), to: &payload!)
+            }
         }
-        // Sort only the remaining path keys, leaving records in their batch.
-        for path in edits.keys.sorted(by: recoveryPathPrecedes) {
-            let relativePath = relative(path)
-            if let entry = entry(for: edits[path]!) {
+        var validations = 0
+        // Same final visitor for counting compaction and writing a small delta.
+        // Neither over-budget prefixes nor compressed moves bypass bad suffixes.
+        try edits.forEachSorted { path, ordinal in
+            if let entry = entry(for: ordinal) {
                 guard let node = try identities.diskNode(at: path, root: previous.manifest.root),
                       node.observation == entry.observation else { throw invalidIndex("unbound encoded identity upsert") }
-                append(.upsert(path: relativePath, stable: node.id, parent: node.parent, entry: entry), to: &payload)
+                if payload != nil {
+                    append(.upsert(path: relative(path), stable: node.id, parent: node.parent, entry: entry), to: &payload!)
+                }
             } else {
                 guard let stable = oldIDs.identity(at: oldPath(path))?.value else { throw invalidIndex("unbound encoded identity deletion") }
-                append(.remove(path: relativePath, expected: stable), to: &payload)
+                if payload != nil { append(.remove(path: relative(path), expected: stable), to: &payload!) }
             }
+            validations += 1
         }
-        return EncodedDelta(data: magic + Data(SHA256.hash(data: payload.data)) + payload.data,
-                            operations: moves.count + edits.count, moves: moves.count)
+        if compact {
+            inspect?(EncodingWork(countedDecision: true, plans: plans, headerEncodings: headerEncodings,
+                ordinaryValidations: validations, payloads: payloads, checksums: checksums))
+            return .compaction(exactBytes: exactBytes!, operations: operationCount, moves: moves.count)
+        }
+        // Check the independent tally before hashing/publishing; any mismatch
+        // fails closed. The fallback still computes policy from actual Data.
+        let bytes = try IdentityDeltaWireSize.adding(40, payload!.data.count)
+        guard exactBytes == nil || exactBytes == bytes else { throw invalidIndex("identity delta wire size mismatch") }
+        let digest = Data(SHA256.hash(data: payload!.data)); checksums += 1
+        let encoded = EncodedDelta(data: magic + digest + payload!.data,
+                                  operations: operationCount, moves: moves.count)
+        inspect?(EncodingWork(countedDecision: countedDecision, plans: plans, headerEncodings: headerEncodings,
+            ordinaryValidations: validations, payloads: payloads, checksums: checksums))
+        if !countedDecision, compactWhen?(encoded.data.count) == true {
+            return .compaction(exactBytes: encoded.data.count, operations: operationCount, moves: moves.count)
+        }
+        return .delta(encoded)
     }
 
     static func apply(_ data: Data, reference: DeltaReference, to tree: inout IncrementalTree,
@@ -184,17 +294,19 @@ enum IdentityDelta {
         }
         // Validate *all* wire records before any candidate mutation. This also
         // bounds every field before constructing TreeEntry's checked observation.
-        var seen = Set<String>(), moveRoots: [String] = [], ordinary = false
+        var seen = Set<String>(), ordinary = false
+        var moveRoots = PathPrefixIndex()
         try visit { operation in
             guard seen.insert(operation.path).inserted else { throw invalidIndex("duplicate identity delta path") }
             switch operation {
             case let .move(source, destination, stable, parent):
                 guard !ordinary, stable > 0, stable < header.priorNextID, parent < header.nextID,
                       !inside(source, destination), !inside(destination, source),
-                      !moveRoots.contains(where: { inside(source, $0) || inside($0, source) || inside(destination, $0) || inside($0, destination) }) else {
+                      !moveRoots.conflicts(with: source), !moveRoots.conflicts(with: destination) else {
                     throw invalidIndex("invalid identity subtree move")
                 }
-                moveRoots.append(source); moveRoots.append(destination)
+                moveRoots.insert(source, ordinal: seen.count)
+                moveRoots.insert(destination, ordinal: seen.count)
             case let .remove(_, stable):
                 ordinary = true
                 guard stable > 0, stable < header.priorNextID else { throw invalidIndex("invalid expected deletion identity") }
@@ -207,7 +319,7 @@ enum IdentityDelta {
             }
         }
         // Release validation-only path strings before allocating edited pages.
-        seen.removeAll(); moveRoots.removeAll()
+        seen.removeAll(); moveRoots = PathPrefixIndex()
         var candidate = tree, candidateIDs = identities
         let prefix = tree.root == "/" ? "/" : tree.root + "/"
         try visit { operation in
@@ -323,16 +435,7 @@ enum IdentityDelta {
     }
     private static func forEachSubtree(_ snapshot: PagedFileIndexSnapshot, at path: String,
                                        _ body: (String, TreeEntry) -> Void) {
-        if let entry = snapshot.entry(atPath: path) { body(path, entry) }
-        let prefix = path + "/", upper = path + "0"
-        for page in snapshot.pages {
-            guard let first = page.paths.first, let last = page.paths.last,
-                  !recoveryPathPrecedes(last, prefix), recoveryPathPrecedes(first, upper) else { continue }
-            for row in page.paths.indices {
-                let current = page.paths[row]
-                if current.utf8.starts(with: prefix.utf8) { body(current, page.entries[row]) }
-            }
-        }
+        CanonicalSubtreeVisitor.forEach(in: snapshot, at: path, body)
     }
     private static func append(_ operation: Operation, to output: inout BinaryWriter) {
         output.bytes(Data(operation.path.utf8))

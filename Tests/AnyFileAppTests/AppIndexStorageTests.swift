@@ -89,10 +89,18 @@ final class AppIndexStorageTests: XCTestCase {
             let identity = first.status().identitySession
             XCTAssertEqual(first.status().fullScans, 1)
             first.stop()
+            let checkpoint: RecoveryState = try {
+                let database = try ManifestDatabase(path: old.appendingPathComponent("manifest.sqlite").path, writable: false)
+                return try XCTUnwrap(database.recoveryHeader())
+            }()
             let target = try prepare(source, home: home, app: app)
+            let active = try RootBinding.capture(source.path)
             let resumed = try ResidentIndex(store: PersistentIndexStore(directory: target), root: source.path)
             defer { resumed.stop() }
-            XCTAssertEqual(resumed.status().fullScans, 0)
+            let diagnostic = try String(decoding: JSONEncoder().encode(checkpoint), as: UTF8.self)
+                + " active=" + String(decoding: JSONEncoder().encode(active), as: UTF8.self)
+                + " age=\(Date().timeIntervalSince(checkpoint.lastFullScan)) " + resumed.status().recovery
+            XCTAssertEqual(resumed.status().fullScans, 0, diagnostic)
             XCTAssertEqual(resumed.status().identitySession, identity)
             XCTAssertEqual(try resumed.view().0.count, 1)
             XCTAssertNil(resumed.status().lastError)

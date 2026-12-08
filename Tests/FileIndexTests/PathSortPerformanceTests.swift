@@ -44,8 +44,8 @@ final class PathSortPerformanceTests: XCTestCase {
                 for (pass, fast) in [false, true, true, false].enumerated() {
                     let result = try BrowseResult(snapshot: fast ? snapshot : reference, status: ResidentStatus(),
                         query: query, sort: .path, ascending: ascending, selection: nil, cancellation: CancellationToken())
-                    if let expected { XCTAssertEqual(result.rows, expected, "all coordinates/order must agree") }
-                    else { expected = result.rows }
+                    if let expected { XCTAssertEqual(Array(result.rows), expected, "all coordinates/order must agree") }
+                    else { expected = Array(result.rows) }
                     // Full comparison is outside engine elapsedMs. It retains a
                     // reference result, intentionally exercising pinned queries.
                     mark("query", ["query": query, "ascending": ascending, "pass": pass,

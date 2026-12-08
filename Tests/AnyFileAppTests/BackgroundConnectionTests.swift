@@ -1,6 +1,7 @@
 import XCTest
 import FileIndex
 import ServiceManagement
+import AnyFileRuntime
 @testable import AnyFileApp
 
 final class BackgroundConnectionTests: XCTestCase {

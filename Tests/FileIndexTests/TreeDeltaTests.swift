@@ -28,7 +28,7 @@ final class TreeDeltaTests: XCTestCase {
     func verify() throws {
         let loaded = try store.load(), fresh = try IncrementalTree(scan(), storage: store.directory.path).pack(token: loaded.manifest.token, startedAt: Date())
         XCTAssertEqual(loaded.search.archiveColumns(), fresh.search.archiveColumns())
-        XCTAssertEqual(loaded.metadata, fresh.metadata); XCTAssertEqual(loaded.parents, fresh.parents)
+        XCTAssertEqual(loaded.metadata, fresh.metadata.materialized); XCTAssertEqual(loaded.parents, fresh.parents)
         let direct = try store.loadTree()
         let pages = try checkedRecoveryPages(direct.tree, columns: direct.columns).pages
         let paged = try PagedFileIndexSnapshot(manifest: direct.manifest, pages: pages,
@@ -36,7 +36,7 @@ final class TreeDeltaTests: XCTestCase {
                 rebuiltSearchRows: direct.tree.entries.count)).materialized()
         XCTAssertEqual(paged.manifest.token, loaded.manifest.token)
         XCTAssertEqual(paged.search.archiveColumns(), fresh.search.archiveColumns())
-        XCTAssertEqual(paged.metadata, fresh.metadata); XCTAssertEqual(paged.parents, fresh.parents)
+        XCTAssertEqual(paged.metadata, fresh.metadata.materialized); XCTAssertEqual(paged.parents, fresh.parents)
     }
     func checkedRecoveryPages(_ tree: IncrementalTree, columns: RecoverySearchColumns) throws -> (pages: [FilePage], report: SearchColumnReuseReport) {
         let result = try PagedFileIndexSnapshot.restoring(tree, columns: columns)
@@ -128,7 +128,7 @@ final class TreeDeltaTests: XCTestCase {
         let expected = try IncrementalTree(scan(), storage: writer.storage).pack(token: saved.manifest.token, startedAt: Date())
         let actual = try PagedFileIndexSnapshot.initial(manifest: direct.manifest, tree: direct.tree).materialized()
         XCTAssertEqual(actual.search.archiveColumns(), expected.search.archiveColumns())
-        XCTAssertEqual(actual.parents, expected.parents); XCTAssertEqual(actual.metadata, expected.metadata)
+        XCTAssertEqual(actual.parents, expected.parents); XCTAssertEqual(actual.metadata, expected.metadata.materialized)
     }
     func testDirectTreeRestoreRejectsIncompleteHierarchy() throws {
         try put("file")

@@ -3,6 +3,122 @@ import SearchCore
 @testable import FileIndex
 
 final class BrowseResultsTests: XCTestCase {
+    func testBoundedSortOrderReusePreservesEverySortDirectionPagingAndGeneration() throws {
+        let snapshot = try fixture(9000), changed = try fixture(9001)
+        for sort in BrowseSort.allCases {
+            for ascending in [true, false] {
+                let cache = BrowseSortCache()
+                for (index, query) in ["张三", "*", "张三", "张三-1", "missing"].enumerated() {
+                    let selected = snapshot.identity(at: 7001)
+                    let cached = try BrowseResult(snapshot: snapshot, status: ResidentStatus(), query: query, sort: sort,
+                        ascending: ascending, selection: selected, cancellation: CancellationToken(), sortCache: cache)
+                    let independent = try BrowseResult(snapshot: snapshot, status: ResidentStatus(), query: query, sort: sort,
+                        ascending: ascending, selection: selected, cancellation: CancellationToken())
+                    XCTAssertEqual(Array(cached.rows), Array(independent.rows))
+                    XCTAssertEqual(cached.selectedRow, independent.selectedRow)
+                    XCTAssertEqual(cache.retainedCoordinateBytes, (snapshot.count - (index == 0 ? 2 : 0)) * 4)
+                    XCTAssertLessThanOrEqual(cache.retainedBytes, cache.maximumBytes)
+                    if index == 2 { XCTAssertEqual(cached.reuse, .sortedIndex) }
+                    for offset in [0, 4095, 8191, cached.rows.count] where offset <= cached.rows.count {
+                        XCTAssertEqual(try cached.hits(offset: offset, count: 127).map(\.path),
+                            try independent.hits(offset: offset, count: 127).map(\.path))
+                    }
+                }
+                XCTAssertNil(cache.lookup(changed, sort: sort, ascending: ascending))
+                XCTAssertEqual(cache.retainedCoordinateBytes, 0)
+                let rebuilt = try BrowseResult(snapshot: changed, status: ResidentStatus(), query: "张三", sort: sort,
+                    ascending: ascending, selection: nil, cancellation: CancellationToken(), sortCache: cache)
+                let independent = try BrowseResult(snapshot: changed, status: ResidentStatus(), query: "张三", sort: sort,
+                    ascending: ascending, selection: nil, cancellation: CancellationToken())
+                XCTAssertEqual(rebuilt.rows, independent.rows)
+                XCTAssertEqual(cache.retainedCoordinateBytes, (changed.count - 2) * 4)
+                XCTAssertNil(cache.lookup(changed, sort: sort, ascending: !ascending))
+            }
+        }
+    }
+    func testSortCacheBudgetExpiryUnsortedAndCancelledQueries() throws {
+        let snapshot = try fixture(9000)
+        var now = 10.0
+        let cache = BrowseSortCache(clock: { now })
+        let all = try BrowseResult(snapshot: snapshot, status: ResidentStatus(), query: "", sort: .name,
+            ascending: true, selection: nil, cancellation: CancellationToken(), sortCache: cache)
+        XCTAssertEqual(cache.retainedCoordinateBytes, 36_000)
+        now = 20; XCTAssertNotNil(cache.lookup(snapshot, sort: .name, ascending: true))
+        cache.expire(before: 19); XCTAssertEqual(cache.retainedCoordinateBytes, 36_000)
+        cache.expire(before: 21); XCTAssertEqual(cache.retainedCoordinateBytes, 0)
+        let tooSmall = BrowseSortCache(maximumBytes: 100)
+        let uncached = try BrowseResult(snapshot: snapshot, status: ResidentStatus(), query: "张三", sort: .name,
+            ascending: true, selection: nil, cancellation: CancellationToken(), sortCache: tooSmall)
+        XCTAssertEqual(tooSmall.retainedCoordinateBytes, 0); XCTAssertEqual(uncached.reuse, .none)
+        let indexOrder = try BrowseResult(snapshot: snapshot, status: ResidentStatus(), query: "", sort: .name,
+            ascending: true, selection: nil, cancellation: CancellationToken(), ordered: false, sortCache: cache)
+        XCTAssertEqual(cache.retainedCoordinateBytes, 0); XCTAssertEqual(indexOrder.rows.coordinateBytes, 0)
+        cache.store(all.rows, snapshot: snapshot, sort: .name, ascending: true)
+        let cancelled = try CancellationToken(); cancelled.cancel()
+        XCTAssertThrowsError(try BrowseResult(snapshot: snapshot, status: ResidentStatus(), query: "张三", sort: .name,
+            ascending: true, selection: nil, cancellation: cancelled, sortCache: cache))
+        cache.clear(); XCTAssertEqual(cache.retainedCoordinateBytes, 0)
+    }
+    func testSortCacheReleasesOldGenerationInsteadOfKeepingASnapshotChain() throws {
+        let cache = BrowseSortCache()
+        var old: PagedFileIndexSnapshot? = try fixture(5000)
+        weak var retired = old
+        do {
+            let result = try BrowseResult(snapshot: old!, status: ResidentStatus(), query: "", sort: .name,
+                ascending: true, selection: nil, cancellation: CancellationToken(), sortCache: cache)
+            XCTAssertEqual(result.rows.count, 5000)
+        }
+        old = nil; XCTAssertNotNil(retired, "One current order may pin its immutable generation")
+        let next = try fixture(5001)
+        XCTAssertNil(cache.lookup(next, sort: .name, ascending: true))
+        XCTAssertNil(retired, "Invalidation must release the obsolete generation, not retain a chain")
+        XCTAssertEqual(cache.retainedCoordinateBytes, 0)
+    }
+    func testUnsortedAllNamesUseImplicitRowsWithExactPagingAndSelection() throws {
+        let snapshot = try fixture(9000), chosen = 7001
+        let selection = try XCTUnwrap(snapshot.identity(at: chosen))
+        let expected = snapshot.pages.enumerated().flatMap { page, value in
+            value.paths.indices.map { UInt64(page) << 32 | UInt64($0) }
+        }
+        for query in ["", "*", "***"] {
+            for sort in BrowseSort.allCases {
+                let result = try BrowseResult(snapshot: snapshot, status: ResidentStatus(), query: query, sort: sort,
+                    ascending: false, selection: selection, cancellation: CancellationToken(), ordered: false)
+                XCTAssertEqual(result.rows.coordinateBytes, 0)
+                XCTAssertEqual(Array(result.rows), expected)
+                XCTAssertEqual(result.selectedRow, chosen)
+                for offset in [0, 4095, 4096, 8191, 8999, 9000] {
+                    let end = min(snapshot.count, offset + 127)
+                    XCTAssertEqual(try result.hits(offset: offset, count: 127).map(\.path),
+                        (offset..<end).map { snapshot.path(at: $0) })
+                }
+                XCTAssertNil(result.rows.firstIndex(of: UInt64.max))
+                XCTAssertNil(result.rows.firstIndex(of: UInt64(4096)))
+            }
+        }
+        let filtered = try BrowseResult(snapshot: snapshot, status: ResidentStatus(), query: "?", sort: .name,
+            ascending: true, selection: nil, cancellation: CancellationToken(), ordered: false)
+        XCTAssertTrue(filtered.rows.isEmpty, "A single Unicode wildcard must not take the all-name shortcut")
+        let token = try CancellationToken(); token.cancel()
+        XCTAssertThrowsError(try BrowseResult(snapshot: snapshot, status: ResidentStatus(), query: "*", sort: .name,
+            ascending: true, selection: nil, cancellation: token, ordered: false))
+    }
+
+    func testImplicitRowsHandleEmptyAndLeadingEmptyPages() throws {
+        let original = try fixture(100), empty = FilePage(paths: [], entries: [], search: SnapshotBuilder().finish())
+        func layout(_ pages: [FilePage]) -> PagedFileIndexSnapshot {
+            PagedFileIndexSnapshot(manifest: original.manifest, pages: pages, memoryUpdate: original.memoryUpdate)
+        }
+        let noPages = BrowseRows(all: layout([])), oneEmpty = BrowseRows(all: layout([empty]))
+        XCTAssertEqual(noPages, oneEmpty); XCTAssertTrue(noPages.isEmpty)
+        XCTAssertNil(oneEmpty.firstIndex(of: 0))
+        let shifted = BrowseRows(all: layout([empty] + original.pages + [empty]))
+        for row in 0..<original.count {
+            XCTAssertEqual(shifted[row], UInt64(1) << 32 | UInt64(row))
+            XCTAssertEqual(shifted.firstIndex(of: shifted[row]), row)
+        }
+        XCTAssertNil(shifted.firstIndex(of: 0))
+    }
     func testUnsortedResultsKeepIndexOrderUntilAnExplicitSort() throws {
         let snapshot = try fixture()
         for query in ["", "张三-1", "*张三-1?.txt", "missing"] {
@@ -31,6 +147,58 @@ final class BrowseResultsTests: XCTestCase {
             XCTAssertEqual(sorted.rows, independent.rows)
             XCTAssertEqual(sorted.reuse, .none, "An index-order predecessor is not a sorted result")
             if query.isEmpty { XCTAssertGreaterThan(paths.count, 500); XCTAssertNotEqual(sorted.rows, unsorted.rows) }
+        }
+    }
+
+    func testAdaptiveUnsortedPagingSelectionRefinementAndPredecessorLifetime() throws {
+        let snapshot = try fixture(20000)
+        for query in ["张三", "张三-19", "张三-19999", "*张三*1?.txt", "missing"] {
+            var previous: BrowseResult? = try BrowseResult(snapshot: snapshot, status: ResidentStatus(), query: query,
+                sort: .name, ascending: true, selection: nil, cancellation: CancellationToken(), ordered: false)
+            weak var retired = previous
+            let pattern = FilenamePattern(query)
+            let expected = snapshot.pages.enumerated().flatMap { page, value in
+                value.paths.indices.compactMap { row -> UInt64? in
+                    pattern.matches(snapshot: value.search, row: row) ? UInt64(page) << 32 | UInt64(row) : nil
+                }
+            }
+            XCTAssertEqual(Array(previous!.rows), expected)
+            XCTAssertEqual(previous!.rows.materialized, expected)
+            for index in expected.indices { XCTAssertEqual(previous!.rows.firstIndex(of: expected[index]), index) }
+            for offset in stride(from: 0, to: expected.count, by: 503) {
+                let end = min(expected.count, offset + 127)
+                XCTAssertEqual(Array(previous!.rows[offset..<end]), Array(expected[offset..<end]))
+            }
+            if query == "张三" { XCTAssertLessThan(previous!.rows.coordinateBytes, snapshot.count / 2) }
+            let selectedIndex = expected.isEmpty ? nil : expected.count / 2
+            let selected = try selectedIndex.flatMap { try previous!.hits(offset: $0, count: 1).first?.identity }
+            let same = try BrowseResult(snapshot: snapshot, status: ResidentStatus(), query: query, sort: .size,
+                ascending: false, selection: selected, cancellation: CancellationToken(), previous: previous, ordered: false)
+            XCTAssertEqual(same.reuse, .identical); XCTAssertEqual(same.rows, previous!.rows)
+            XCTAssertEqual(same.selectedRow, selectedIndex)
+            let narrowedQuery = query == "张三-19" ? "张三-199" : query + "x"
+            let narrowed = try BrowseResult(snapshot: snapshot, status: ResidentStatus(), query: narrowedQuery, sort: .name,
+                ascending: true, selection: nil, cancellation: CancellationToken(), previous: previous, ordered: false)
+            let independent = try BrowseResult(snapshot: snapshot, status: ResidentStatus(), query: narrowedQuery, sort: .name,
+                ascending: true, selection: nil, cancellation: CancellationToken(), ordered: false)
+            XCTAssertEqual(narrowed.rows, independent.rows)
+            if query == "张三-19" || query == "张三-19999" { XCTAssertEqual(narrowed.reuse, .filtered) }
+            previous = nil; XCTAssertNil(retired)
+            XCTAssertEqual(Array(same.rows), expected)
+        }
+    }
+
+    func testSortedCoordinatesPackWithoutTruncatingOversizedLayouts() {
+        let addresses: [UInt64] = [0, 4095, UInt64(1) << 32, UInt64((1 << 20) - 1) << 32 | 4095]
+        let packed = BrowseRows(addresses)
+        XCTAssertEqual(packed.coordinateBytes, addresses.count * 4)
+        XCTAssertEqual(Array(packed), addresses); XCTAssertEqual(packed.materialized, addresses)
+        for (index, value) in addresses.enumerated() { XCTAssertEqual(packed.firstIndex(of: value), index) }
+        for value: UInt64 in [4096, UInt64(1 << 20) << 32, UInt64.max] {
+            XCTAssertNil(packed.firstIndex(of: value))
+            let fallback = BrowseRows(addresses + [value])
+            XCTAssertEqual(fallback.coordinateBytes, (addresses.count + 1) * 8)
+            XCTAssertEqual(Array(fallback), addresses + [value])
         }
     }
 

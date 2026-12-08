@@ -44,6 +44,24 @@ final class CompactionPolicyTests: XCTestCase {
         XCTAssertFalse(CompactionPolicy.shouldPrepare(manifest(baseBytes: 24 * 1024 * 1024, changes: 1, deltaBytes: floor - 1)))
         XCTAssertTrue(CompactionPolicy.shouldPrepare(manifest(baseBytes: 24 * 1024 * 1024, changes: 1, deltaBytes: floor)))
     }
+    func testPackedMappedBaseUsesReplayBudgetRatherThanTinyFileCount() {
+        var mapped = manifest(baseBytes: 240 * 1024 * 1024, changes: 128, deltaBytes: 512)
+        func withDeltas(_ deltas: [DeltaReference]) -> IndexManifest {
+            IndexManifest(formatVersion: 5, token: mapped.token, root: mapped.root,
+                startedAt: mapped.startedAt, completedAt: mapped.completedAt, entryCount: mapped.entryCount,
+                coverage: mapped.coverage, segment: mapped.segment, segmentBytes: mapped.segmentBytes,
+                normalization: mapped.normalization, deltas: deltas)
+        }
+        mapped = withDeltas(mapped.deltas!)
+        XCTAssertFalse(CompactionPolicy.shouldPrepare(mapped))
+        XCTAssertFalse(CompactionPolicy.requiresCompaction(mapped, adding: 512))
+        var packed = mapped.deltas![0]; packed.transactions = 4096
+        let ready = withDeltas([packed])
+        XCTAssertTrue(CompactionPolicy.shouldPrepare(ready))
+        XCTAssertFalse(CompactionPolicy.requiresCompaction(ready, adding: 512))
+        packed.transactions = 8192
+        XCTAssertTrue(CompactionPolicy.requiresCompaction(withDeltas([packed]), adding: 512))
+    }
     func testSingleDurableLargeDeltaCanRebaseAndResumeWithoutLosingOldReaders() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

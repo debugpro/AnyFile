@@ -114,10 +114,7 @@ struct RecoveryState: Codable {
             volumeCheckpoint.canResume(in: scope, currentEventIDs: currentEventIDs)
     }
 }
-public struct IdentityBindingReport: Codable {
-    public var parentRows = 0
-    public var pathRows = 0
-}
+
 struct IdentityRecord: Codable {
     /// Temporary parent-first record coordinates, never persisted or used as durable IDs.
     struct Binding { let parentRow: Int; let name: String } // -1 denotes the search root.
@@ -160,24 +157,53 @@ struct RecoveryUpdate {
     }
     static func delta(token: SnapshotToken, changes: some DeltaBatch, previous: EntryIdentities, identities: EntryIdentities, entries: EntryTable, position: RecoveryPosition) throws -> RecoveryUpdate {
         let root = position.binding.root
+        let before = previous.entryTable, after = identities.entryTable
+        let verified: VerifiedLocalNodes? = {
+            guard recoveryPathEqual(root, before.root), recoveryPathEqual(root, after.root),
+                  previous.lineage == before.lineage, identities.lineage == after.lineage,
+                  entries.sameStorageView(as: after),
+                  let value = changes.verifiedLocalNodes(before: before, after: after),
+                  value.count == changes.count, value.matches(before: before, after: after) else { return nil }
+            return value
+        }()
         return RecoveryUpdate(state: position.state(token: token, identities: identities), stream: { visit in
             var reboundChildren = Set<UInt32>()
             func writeIfChanged(_ node: IdentityNode) throws {
                 let old = try previous.diskNode(stable: node.id, root: root)
                 if old != node { try visit(.upsert(node)) }
             }
-            for change in changes {
-                let path = (root == "/" ? "" : root) + "/" + change.relativePath
-                let old = previous.identity(at: path)
-                if let old, !identities.contains(old) { try visit(.remove(old.value)) }
-                if let node = try identities.diskNode(at: path, root: root) { try writeIfChanged(node) }
-                // A replaced directory can have unchanged children whose parent
-                // stable ID changed. Keep only child coordinates until streaming.
-                if let old, let new = identities.identity(at: path), old != new,
-                   entries[path]?.metadata.isDirectory == true {
-                    // Coordinates belong to the identity table. The replacement
-                    // search tree may use a different local-node lineage.
-                    reboundChildren.formUnion(identities.directChildNodes(of: path))
+            if let verified {
+                for row in changes.indices {
+                    let oldLocal = verified.before(at: row), newLocal = verified.after(at: row)
+                    let old = oldLocal == 0 ? nil : previous.identity(atLocal: oldLocal, lineage: before.lineage)
+                    let new = newLocal == 0 ? nil : identities.identity(atLocal: newLocal, lineage: after.lineage)
+                    if let old, !identities.contains(old) { try visit(.remove(old.value)) }
+                    if newLocal != 0, let node = try identities.diskNode(local: UInt64(newLocal), root: root) {
+                        try writeIfChanged(node)
+                    }
+                    if let old, let new, old != new,
+                       after.entry(atNode: UInt64(newLocal))?.metadata.isDirectory == true {
+                        // Changed directory IDs also rebind unchanged children.
+                        // Resolve this rare subtree against the identity table,
+                        // preserving the established child-coordinate semantics.
+                        let path = changes.fullPath(at: row, root: root)
+                        reboundChildren.formUnion(identities.directChildNodes(of: path))
+                    }
+                }
+            } else {
+                for change in changes {
+                    let path = (root == "/" ? "" : root) + "/" + change.relativePath
+                    let old = previous.identity(at: path)
+                    if let old, !identities.contains(old) { try visit(.remove(old.value)) }
+                    if let node = try identities.diskNode(at: path, root: root) { try writeIfChanged(node) }
+                    // A replaced directory can have unchanged children whose parent
+                    // stable ID changed. Keep only child coordinates until streaming.
+                    if let old, let new = identities.identity(at: path), old != new,
+                       entries[path]?.metadata.isDirectory == true {
+                        // Coordinates belong to the identity table. The replacement
+                        // search tree may use a different local-node lineage.
+                        reboundChildren.formUnion(identities.directChildNodes(of: path))
+                    }
                 }
             }
             for local in reboundChildren {

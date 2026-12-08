@@ -3,53 +3,15 @@ import Darwin
 import CoreServices
 import SearchCore
 
-public struct ResidentStatus: Codable {
-    public var state: String = "starting"
-    public var manifest: IndexManifest?
-    public var lastError: String?
-    public var fullScans: Int = 0
-    public var incrementalBatches: Int = 0
-    public var lastInspectedEntries: Int = 0
-    public var lastUpdateMs: Double = 0
-    public var pendingPaths: Int = 0
-    public var workingSetRelocations: Int = 0
-    public var lastStorageWrite: StorageWriteReport?
-    public var memoryUpdate: MemoryUpdateReport?
-    public var identitySession: UUID?
-    public var startupStageMs: [String: Double]?
-    /// First-build progress, separate from readiness/state and never persisted.
-    public var startupPhase: String?
-    public var recoveryStageMs: [String: Double]?
-    public var recoverySearchRows: SearchColumnReuseReport?
-    public var recoveryIdentityRows: IdentityBindingReport?
-    public var reclamation = ReclamationReport()
-    public var recovery = "initial full reconciliation"
-    public var durableEventID: UInt64 = 0
-    public var durableVolumeCursors: [String: UInt64]?
-    public var scannedEntries: Int?
-    public var entryLimit: Int?
-    public var restoringIdentities: Bool?
-    public var reconciling: Bool?
-    public var searchableAfterMs: Double?
-    public var compacting: Bool?
-    public var maintenanceError: String?
-    public var resumedFromHistory: Bool?
-    public var startupRescanScopes: [String]?
-    public var replayingHistory: Bool?
-    public var historyReplayMs: Double?
-    public var historyInspectedEntries: Int?
-    public var storageRelocationFrom: String?
-    public var storageRelocationInspectedEntries: Int?
-    /// Storage may be replaced without a logical token change during compaction.
-    /// Window leases must then refresh so they stop retaining retired pages.
-    public var storageRevision: UUID?
-}
+
 
 struct ResidentTestHooks {
     var deviceHistoryBoundary: ((Int32, TimeInterval) -> UInt64)?
+    var journalBoundarySeed: ((RootBinding, String) -> UInt64)?
     var snapshotRestored: (() -> Void)?
     var backgroundScanned: (() -> Void)?
     var compactionPreparing: (() -> Void)?
+    var storageCompressionPreparing: (() -> Void)?
     var forceHostEvents = false
     var forceVolumeEvents = false
     var historyReplayed: (() -> Void)?
@@ -59,6 +21,10 @@ struct ResidentTestHooks {
     /// Deterministic inbox tests inject events explicitly. Real streams may
     /// legitimately coalesce startup writes into an ancestor/root repair event.
     var suppressNativeEvents = false
+    var reconciliationPlanChosen: ((Bool) -> Void)?
+    var recordReconciliationPlanChosen: ((Bool) -> Void)?
+    var changeCaptureBudget: ChangePathBudget? = .resident
+    var incrementalCoordinatePlanChosen: ((Bool) -> Void)?
 }
 
 /// Serialized updates and a short publication lock. Search owns a complete immutable generation.
@@ -70,10 +36,14 @@ public final class ResidentIndex {
     private let backgroundWork: Bool
     private let forceReconcile: Bool
     private let hooks: ResidentTestHooks
-    private let queue = DispatchQueue(label: "anyfile.index-updates", qos: .utility)
-    private let scanQueue = DispatchQueue(label: "anyfile.reconciliation", qos: .utility)
-    private let compactionQueue = DispatchQueue(label: "anyfile.compaction", qos: .utility)
+    private let queue = DispatchQueue(label: "anyfile.index-updates", qos: .utility, autoreleaseFrequency: .workItem)
+    private let scanQueue = DispatchQueue(label: "anyfile.reconciliation", qos: .utility, autoreleaseFrequency: .workItem)
+    private let compactionQueue = DispatchQueue(label: "anyfile.compaction", qos: .utility, autoreleaseFrequency: .workItem)
+    private var memoryReclamationQueued = false
     private var compactionID: UUID?
+    private var storageCompressionID: UUID?
+    private var storageCompressionControl: CompressionControl?
+    private var lastStorageCompressionAttempt: String?
     private var lastCompactionAttempt: SnapshotToken?
     private var reconciliationID: UUID?
     private var reconciliationPaths = Set<String>()
@@ -91,6 +61,9 @@ public final class ResidentIndex {
     private var shallowDirty = Set<String>()
     private var full = false
     private var scheduled = false
+    private var pendingCheckpoint: RecoveryState?
+    private var checkpointScheduled = false
+    private var lastCheckpointAt: Double = 0
     private var stopped = false
     private let ingressLock = NSLock()
     private var incoming: [String: UInt32] = [:]
@@ -142,7 +115,7 @@ public final class ResidentIndex {
                 do { try self.bootstrap(reconcileSeconds: reconcileSeconds) }
                 catch { self.updateInfo { $0.state = "failed"; $0.lastError = String(describing: error) } }
             }
-        } else { try queue.sync { try bootstrap(reconcileSeconds: reconcileSeconds) } }
+        } else { try queue.sync { try autoreleasepool { try bootstrap(reconcileSeconds: reconcileSeconds) } } }
     }
 
     private func bootstrap(reconcileSeconds: Double) throws {
@@ -264,14 +237,16 @@ public final class ResidentIndex {
             do {
                 var replacement = tree!
                 let inspected = try replacement.refresh(paths: [], limit: limit, bestEffort: !strict,
-                    relocatingStorageFrom: relocation.previousStorage)
+                    relocatingStorageFrom: relocation.previousStorage, changeBudget: hooks.changeCaptureBudget)
                 guard scope.isCurrent() else { throw invalidIndex("volume scope changed during storage relocation") }
                 let position = RecoveryPosition(binding: state.binding, eventID: state.eventID,
                     lastFullScan: state.lastFullScan, volumeCheckpoint: relocation.checkpoint)
                 let snapshot: PagedFileIndexSnapshot
-                if !replacement.changedPaths.isEmpty || replacement.coverage != current.manifest.coverage {
+                let changes = try ReconciliationDeltaBatch.incremental(from: tree!, to: replacement)
+                hooks.incrementalCoordinatePlanChosen?(replacement.requiresCoordinateChanges)
+                if !changes.isEmpty || replacement.coverage != current.manifest.coverage {
                     snapshot = try writer!.commitPaged(previous: current, replacement: replacement,
-                        changes: DeltaSegment.batch(in: replacement, paths: replacement.changedPaths),
+                        changes: changes,
                         token: writer!.nextToken(), startedAt: Date(), position: position)
                     if let identities = snapshot.identities { replacement.entries = identities.entryTable }
                     installCommittedTree(&replacement)
@@ -287,6 +262,15 @@ public final class ResidentIndex {
                 // Leave the old checkpoint ineligible for the new path. Normal
                 // full reconciliation remains the fallback for an uncertain repair.
                 updateInfo { $0.recovery = "full reconciliation: storage relocation repair failed (\(error))" }
+            }
+        }
+        // Restoring validated rows also restores their durable checkpoint. An
+        // empty replay may now defer its next checkpoint write, so status must
+        // not depend on that otherwise unnecessary write to initialize cursors.
+        if let restored {
+            updateInfo {
+                $0.durableEventID = restored.eventID
+                $0.durableVolumeCursors = restored.volumeCheckpoint?.cursors
             }
         }
         let activeHostScope = useDevice || usesVolumeEvents ? nil : try? HostEventScope.capture(root: root, storage: writer!.storage)
@@ -367,6 +351,7 @@ public final class ResidentIndex {
             try reconcile()
         }
         migrateLegacyIndexIfNeeded()
+        scheduleMemoryReclamation(entries: current?.count ?? 0)
         let timer = DispatchSource.makeTimerSource(queue: queue)
         // Valid volume histories survive long offline intervals. Do not immediately
         // erase that benefit with an expired wall-clock sweep on reopen. Permission
@@ -404,33 +389,60 @@ public final class ResidentIndex {
     public func stop() {
         queue.sync {
             guard !stopped else { return }
+            // An older cursor remains safe after a crash; an orderly stop can
+            // cheaply save the latest fully inspected no-change batch.
+            if let state = pendingCheckpoint, recoveryValidated, !full, reconciliationID == nil,
+               state.token == current?.manifest.token {
+                try? writer?.savePosition(state)
+            }
+            pendingCheckpoint = nil
             stopped = true; timer?.cancel(); timer = nil; watcher?.stop(); watcher = nil
             volumeWatcher?.stop(); volumeWatcher = nil
             directoryHistoryWatcher?.stop(); directoryHistoryWatcher = nil; writer = nil
+            storageCompressionControl?.cancel(); storageCompressionControl = nil; storageCompressionID = nil
             reconciliationID = nil; compactionID = nil
-            updateInfo { $0.state = "stopped"; $0.reconciling = false; $0.compacting = false }
+            updateInfo { $0.state = "stopped"; $0.reconciling = false; $0.compacting = false; $0.compressingStorage = false }
         }
     }
-    deinit { timer?.cancel(); watcher?.stop(); volumeWatcher?.stop(); directoryHistoryWatcher?.stop() }
+    deinit { storageCompressionControl?.cancel(); timer?.cancel(); watcher?.stop(); volumeWatcher?.stop(); directoryHistoryWatcher?.stop() }
 
     private func updateInfo(_ body: (inout ResidentStatus) -> Void) {
         publication.lock(); body(&info); publication.unlock()
     }
     private func publish(_ snapshot: PagedFileIndexSnapshot) {
+        pendingCheckpoint = nil
+        lastCheckpointAt = monotonicMilliseconds()
         publication.lock()
         current = snapshot; info.manifest = snapshot.manifest; info.lastStorageWrite = writer?.lastWrite
         info.storageRevision = UUID()
         info.memoryUpdate = snapshot.memoryUpdate; info.identitySession = snapshot.identitySession
         publication.unlock()
         scheduleCompaction()
+        scheduleStorageCompression()
+    }
+    private func scheduleMemoryReclamation(entries: Int) {
+        guard entries >= 100_000, !stopped, !memoryReclamationQueued else { return }
+        memoryReclamationQueued = true
+        // Enqueue after the current work item: its scan/compaction columns and
+        // autoreleased objects must die before asking malloc to release caches.
+        // This neither discards live snapshots nor evicts mapped index pages.
+        // Never run per query/update or while holding the publication lock.
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.memoryReclamationQueued = false
+            guard !self.stopped else { return }
+            _ = malloc_zone_pressure_relief(nil, 0)
+        }
     }
     private func scheduleCompaction() {
-        guard backgroundWork, !stopped, !deviceRebaseInProgress, compactionID == nil, let snapshot = current,
-              snapshot.manifest.formatVersion == 4, snapshot.identities != nil, CompactionPolicy.shouldPrepare(snapshot.manifest),
+        guard backgroundWork, !stopped, !deviceRebaseInProgress, compactionID == nil, storageCompressionID == nil, let snapshot = current,
+              snapshot.manifest.usesMappedBase, snapshot.identities != nil, CompactionPolicy.shouldPrepare(snapshot.manifest),
               lastCompactionAttempt != snapshot.manifest.token else { return }
         guard let writer else { return }
         let id = UUID(), hook = hooks.compactionPreparing, stagingDirectory = writer.canonical
+        let entryCount = snapshot.count
         compactionID = id; lastCompactionAttempt = snapshot.manifest.token
+        writer.deltaPackBoundary = snapshot.manifest.token
         // Mapped identities share the base. One immutable generation is pinned
         // while preparing, including the authoritative IDs encoded in the file.
         let input = PagedFileIndexSnapshot(manifest: snapshot.manifest, pages: snapshot.pages,
@@ -442,6 +454,7 @@ public final class ResidentIndex {
             self?.queue.async { [weak self] in
                 guard let self, !self.stopped, self.compactionID == id, let writer = self.writer else { return }
                 self.compactionID = nil
+                writer.deltaPackBoundary = nil
                 self.updateInfo { $0.compacting = false }
                 do {
                     if let installed = try writer.installCompactionState(result.get()), let latest = self.current {
@@ -454,7 +467,9 @@ public final class ResidentIndex {
                         }
                     }
                     self.updateInfo { $0.maintenanceError = nil }
+                    self.scheduleMemoryReclamation(entries: entryCount)
                     self.scheduleCompaction()
+                    self.scheduleStorageCompression()
                 } catch {
                     // Maintenance failure must not discard live updates or force a full sweep.
                     self.updateInfo { $0.maintenanceError = String(describing: error) }
@@ -462,11 +477,45 @@ public final class ResidentIndex {
             }
         }
     }
+    /// The first searchable publication never waits for compression. Reserve one
+    /// idle task per immutable base, mutually exclusive with full compaction.
+    /// A per-task token prevents stopped residents from starting delayed I/O.
+    private func scheduleStorageCompression() {
+        guard backgroundWork, !stopped, !deviceRebaseInProgress, compactionID == nil,
+              storageCompressionID == nil, let snapshot = current, snapshot.identities != nil,
+              let writer, lastStorageCompressionAttempt != snapshot.manifest.segment,
+              PreparedStorageCompression.eligible(snapshot.manifest, directory: writer.canonical) else { return }
+        let id = UUID(), control = CompressionControl(), manifest = snapshot.manifest, directory = writer.canonical
+        let hook = hooks.storageCompressionPreparing
+        storageCompressionID = id; storageCompressionControl = control
+        lastStorageCompressionAttempt = manifest.segment
+        updateInfo { $0.compressingStorage = true }
+        compactionQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard !control.isStopping else { return }
+            hook?()
+            let result = Result { try PreparedStorageCompression(manifest: manifest, directory: directory, control: control) }
+            self?.queue.async { [weak self] in
+                guard let self, !self.stopped, self.storageCompressionID == id, let writer = self.writer else { return }
+                self.storageCompressionID = nil; self.storageCompressionControl = nil
+                do {
+                    if let prepared = try result.get(), let installed = try writer.installStorageCompression(prepared),
+                       let restored = installed.restored, let snapshot = restored.mappedSnapshot, let latest = self.current {
+                        self.tree?.entries = restored.tree.entries
+                        self.publish(try snapshot.repacked(preservingRowsOf: latest))
+                        self.scheduleMemoryReclamation(entries: snapshot.count)
+                    }
+                    self.updateInfo { $0.compressingStorage = false }
+                    self.scheduleCompaction()
+                    self.scheduleStorageCompression()
+                } catch { self.updateInfo { $0.compressingStorage = false; $0.maintenanceError = String(describing: error) } }
+            }
+        }
+    }
     /// Serialize the one-time migration with updates, while already-published
     /// queries remain readable. The bounded FSEvents inbox keeps incoming work.
     private func migrateLegacyIndexIfNeeded() {
         guard !stopped, reconciliationID == nil, compactionID == nil, let writer,
-              let snapshot = current, snapshot.manifest.formatVersion != 4,
+              let snapshot = current, !snapshot.manifest.usesMappedBase,
               lastMigrationAttempt != snapshot.manifest.token, let identities = snapshot.identities else { return }
         lastMigrationAttempt = snapshot.manifest.token
         do {
@@ -507,7 +556,8 @@ public final class ResidentIndex {
         // A full scan covers everything before stream creation. Replaying a conservative
         // disk-history boundary here can otherwise repeatedly redeliver the same root event.
         if let volumeScope {
-            let watcher = try VolumeFileEvents(scope: volumeScope, since: volumeCheckpoint) { [weak self] events in
+            let watcher = try VolumeFileEvents(scope: volumeScope, since: volumeCheckpoint,
+                deviceHistoryBoundary: hooks.deviceHistoryBoundary) { [weak self] events in
                 self?.receive(events, epoch: epoch)
             }
             volumeWatcher = watcher; volumeStart = watcher.startCheckpoint
@@ -523,6 +573,27 @@ public final class ResidentIndex {
     }
     private func deviceBoundary(_ binding: RootBinding, before time: TimeInterval) -> UInt64 {
         hooks.deviceHistoryBoundary?(binding.device, time) ?? binding.boundary(before: time)
+    }
+    /// Only a required full scan may create a private marker. The initial live
+    /// watcher also runs while restoring a valid saved index; seeding that stream
+    /// would add writes/waiting to a restart that needs no enumeration at all.
+    private func prepareReconciliationBoundary() throws {
+        if let volumeWatcher {
+            try volumeWatcher.prepareInitialBoundary(seed: hooks.journalBoundarySeed)
+            volumeStart = volumeWatcher.startCheckpoint
+            for (key, value) in volumeWatcher.startCheckpoint.cursors {
+                pendingVolumeIDs[key] = max(pendingVolumeIDs[key] ?? 0, value)
+            }
+        } else if perDevice, watchStartID == 0, let binding {
+            let seed = hooks.journalBoundarySeed?(binding, writer!.storage) ??
+                JournalBoundarySeed.capture(binding: binding, storage: writer!.storage)
+            guard seed < UInt64.max else { throw invalidIndex("invalid journal marker boundary") }
+            if seed > 0 {
+                // Delivered BEFORE enumeration; never a post-scan high-water ID.
+                watchStartID = seed; pendingID = max(pendingID, seed)
+                deviceBoundaryCutoff = nil
+            }
+        }
     }
     /// The first journal lookup may return no boundary. Retry at most once after
     /// stream creation and once before publishing the scan, ALWAYS for the same
@@ -580,7 +651,14 @@ public final class ResidentIndex {
                     }
                 }
             }
-            if incoming.count + incomingShallow.count > 4096 { incomingFull = true }
+            if incoming.count + incomingShallow.count > 4096 {
+                // A burst in one subtree needs one recursive repair, not a disk sweep.
+                // Shallow events may safely widen to recursive scopes here.
+                if let scopes = compactEventPaths(Set(incoming.keys).union(incomingShallow), root: root) {
+                    incoming = Dictionary(uniqueKeysWithValues: scopes.map { ($0, UInt32(0)) })
+                    incomingShallow.removeAll(keepingCapacity: true)
+                } else { incomingFull = true }
+            }
             if incomingFull { incoming.removeAll(keepingCapacity: true); incomingShallow.removeAll(keepingCapacity: true) }
         }
         guard !drainQueued else { ingressLock.unlock(); return }
@@ -608,11 +686,17 @@ public final class ResidentIndex {
                     if !full { dirty.insert(path) }
                     if reconciliationID != nil && !reconciliationInvalidated {
                         reconciliationPaths.insert(path)
-                        if reconciliationPaths.count > 4096 { reconciliationInvalidated = true; reconciliationPaths.removeAll() }
+                        if reconciliationPaths.count > 4096 {
+                            if let scopes = compactEventPaths(reconciliationPaths, root: root) { reconciliationPaths = scopes }
+                            else { reconciliationInvalidated = true; reconciliationPaths.removeAll() }
+                        }
                     }
                 }
             }
-            if dirty.count > 4096 { full = true }
+            if dirty.count > 4096 {
+                if let scopes = compactEventPaths(dirty, root: root) { dirty = scopes }
+                else { full = true }
+            }
             if full { dirty.removeAll() }
         }
         for rawPath in shallow {
@@ -624,7 +708,11 @@ public final class ResidentIndex {
                 if reconciliationID != nil { reconciliationInvalidated = true }
             }
         }
-        if dirty.count + shallowDirty.count > 4096 { full = true }
+        if dirty.count + shallowDirty.count > 4096 {
+            if let scopes = compactEventPaths(dirty.union(shallowDirty), root: root) {
+                dirty = scopes; shallowDirty.removeAll()
+            } else { full = true }
+        }
         if full { recoveryValidated = false; dirty.removeAll(); shallowDirty.removeAll() }
         // Ignored own-storage events must not cause a checkpoint-write/event feedback loop.
         if scheduleWork && (full || !dirty.isEmpty || !shallowDirty.isEmpty) { schedule() }
@@ -649,6 +737,7 @@ public final class ResidentIndex {
         guard let writer else { return }
         try validateRoot()
         guard reconciliationID == nil else { full = true; return }
+        try prepareReconciliationBoundary()
         let began = monotonicMilliseconds()
         if backgroundWork, tree != nil, identityBinding?.preservesIdentity(binding!) == true {
             let id = UUID(), root = root, storage = writer.storage, limit = limit, strict = strict
@@ -746,8 +835,15 @@ public final class ResidentIndex {
         let canonicalAt = monotonicMilliseconds()
         var canonicalNodes: [UInt64] = []
         if canonical != nil { canonicalNodes.reserveCapacity(scanned.count) }
+        let coordinatePlan = prior.map {
+            ReconciliationDeltaBatch.prefersCoordinates(scan, previousCount: $0.entries.count)
+        } ?? false
+        hooks.reconciliationPlanChosen?(coordinatePlan)
         var replacement: IncrementalTree
-        if let prior { replacement = try IncrementalTree(reconciling: scan, previous: prior) }
+        if let prior {
+            replacement = try IncrementalTree(reconciling: scan, previous: prior,
+                captureChangedPaths: !coordinatePlan, changeBudget: hooks.changeCaptureBudget)
+        }
         else {
             replacement = IncrementalTree(canonical!.scanned, storage: writer.storage,
                 onInsert: { local, _ in canonicalNodes.append(local) })
@@ -756,16 +852,20 @@ public final class ResidentIndex {
         // every intervening event scope before comparing with the newest published tree.
         var touched = replacement.changedPaths
         if !paths.isEmpty {
-            _ = try replacement.refresh(paths: paths, limit: limit, bestEffort: !strict)
+            _ = try replacement.refresh(paths: paths, limit: limit, bestEffort: !strict,
+                changeBudget: hooks.changeCaptureBudget)
             touched.formUnion(replacement.changedPaths)
         }
         try validateRoot()
         let treeAt = monotonicMilliseconds()
         // Replay may restore the same observation at a recycled local coordinate.
         // Compare both against the newest generation before rebinding identities.
-        let changes = prior.map { old in
-            DeltaSegment.reconciliationBatch(from: old, to: replacement, touching: touched)
-        }
+        let changes: ReconciliationDeltaBatch?
+        if let old = prior {
+            changes = try ReconciliationDeltaBatch.make(from: old, to: replacement, previous: current,
+                coordinatePlan: coordinatePlan, touching: touched)
+        } else { changes = nil }
+        hooks.recordReconciliationPlanChosen?(changes?.usedRecordHint ?? false)
         if let volumeScope, !volumeScope.isCurrent() { throw invalidIndex("volume scope changed during reconciliation") }
         let position = RecoveryPosition(binding: binding!, eventID: watchStartID, lastFullScan: Date(), hostScope: hostScope,
                                         volumeCheckpoint: volumeStart)
@@ -821,6 +921,7 @@ public final class ResidentIndex {
             $0.durableVolumeCursors = position.volumeCheckpoint?.cursors
         }
         migrateLegacyIndexIfNeeded()
+        scheduleMemoryReclamation(entries: scanned.count)
     }
     private func flush() {
         guard !stopped, let writer, var replacement = tree else { return }
@@ -848,17 +949,22 @@ public final class ResidentIndex {
                     volumeCheckpoint: reconciliationID == nil && recoveryValidated ? volumeScope.map {
                         VolumeEventCheckpoint(scope: $0, cursors: pendingVolumeIDs)
                     } : nil)
-                let inspected = try replacement.refresh(paths: paths, limit: limit, bestEffort: !strict, shallowDirectories: shallow)
+                let inspected = try replacement.refresh(paths: paths, limit: limit, bestEffort: !strict,
+                    shallowDirectories: shallow, changeBudget: hooks.changeCaptureBudget)
                 try validateRoot()
-                if !replacement.changedPaths.isEmpty || replacement.coverage != tree?.coverage {
+                var persisted = false
+                let changes = try ReconciliationDeltaBatch.incremental(from: tree!, to: replacement)
+                hooks.incrementalCoordinatePlanChosen?(replacement.requiresCoordinateChanges)
+                if !changes.isEmpty || replacement.coverage != tree?.coverage {
                     let snapshot = try writer.commitPaged(previous: current!, replacement: replacement,
-                        changes: DeltaSegment.batch(in: replacement, paths: replacement.changedPaths),
+                        changes: changes,
                         token: writer.nextToken(), startedAt: startedAt, position: position)
                     if let identities = snapshot.identities { replacement.entries = identities.entryTable }
                     installCommittedTree(&replacement)
                     publish(snapshot)
+                    persisted = true
                 } else if let current, let identities = current.identities {
-                    try writer.savePosition(position.state(token: current.manifest.token, identities: identities))
+                    persisted = try checkpointPosition(position.state(token: current.manifest.token, identities: identities))
                 }
                 let reclamation = writer.collectGarbage()
                 updateInfo {
@@ -867,13 +973,47 @@ public final class ResidentIndex {
                     $0.workingSetRelocations = replacement.relocatedSubtrees
                     $0.lastUpdateMs = monotonicMilliseconds() - began
                     $0.lastError = nil; $0.pendingPaths = 0; $0.state = replacement.coverage.isPartial ? "partial" : "watching"
-                    $0.durableEventID = position.eventID
-                    $0.durableVolumeCursors = position.volumeCheckpoint?.cursors
+                    if persisted {
+                        $0.durableEventID = position.eventID
+                        $0.durableVolumeCursors = position.volumeCheckpoint?.cursors
+                    }
                 }
             }
         } catch {
             retryReconciliation(error)
         }
+    }
+    /// Metadata/content events frequently leave the indexed row unchanged.
+    /// Coalesce only their cursors; actual file-index edits stay durable before
+    /// publication. A crash replays from the older durable cursor.
+    private func checkpointPosition(_ state: RecoveryState) throws -> Bool {
+        let interval = 5000.0
+        let elapsed = monotonicMilliseconds() - lastCheckpointAt
+        if elapsed >= interval {
+            try writer!.savePosition(state)
+            pendingCheckpoint = nil; lastCheckpointAt = monotonicMilliseconds()
+            return true
+        }
+        pendingCheckpoint = state
+        if !checkpointScheduled {
+            checkpointScheduled = true
+            queue.asyncAfter(deadline: .now() + max(0, interval - elapsed) / 1000) { [weak self] in
+                guard let self else { return }
+                self.checkpointScheduled = false
+                guard !self.stopped, self.recoveryValidated, !self.full, self.reconciliationID == nil,
+                      let state = self.pendingCheckpoint, state.token == self.current?.manifest.token,
+                      self.writer != nil else { return }
+                do {
+                    if try self.checkpointPosition(state) {
+                        self.updateInfo {
+                            $0.durableEventID = state.eventID
+                            $0.durableVolumeCursors = state.volumeCheckpoint?.cursors
+                        }
+                    }
+                } catch { self.retryReconciliation(error) }
+            }
+        }
+        return false
     }
     /// Called only after the durable commit/checkpoint has succeeded. Event
     /// ingress and reconciliation replay have their own pending path sets.

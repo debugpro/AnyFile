@@ -9,16 +9,26 @@ public enum DirectoryIndexer {
                      token: SnapshotToken, additionalExclusions: [String] = [], allowUnreadableRoot: Bool = false,
                      traversal: Traversal = .bulk,
                      progress: ((Int) -> Void)? = nil) throws -> ScannedIndex {
-        var builder = SnapshotBuilder(), parents: [UInt32] = [], metadata: [EntryMetadata] = [], observations: [EntryObservation] = []
+        var builder = SnapshotBuilder(), parents: [UInt32] = []
+        var records = CompressedScanRecordBuilder()
         let summary = try walk(root: path, excluding: storage, limit: limit, strict: strict,
             additionalExclusions: additionalExclusions, allowUnreadableRoot: allowUnreadableRoot,
-            traversal: traversal, foreground: true, progress: progress) { name, parent, entry in
+            traversal: traversal, foreground: true, progress: progress,
+            appendPrepared: { names, globalParents, pending in
+                try builder.append(contentsOf: names, rows: 0..<globalParents.count)
+                parents.append(contentsOf: globalParents)
+                for item in pending.prefix(globalParents.count) {
+                    try records.append(item.entry)
+                }
+            }) { name, parent, entry in
             try builder.append(name: name, kind: entry.kind)
-            parents.append(parent); metadata.append(entry.metadata); observations.append(entry.observation!)
+            parents.append(parent); try records.append(entry)
         }
+        let search = builder.finish(token: token)
+        let encoded = try records.finish(kinds: search.columns.kinds)
         return ScannedIndex(root: summary.root, startedAt: summary.startedAt, completedAt: summary.completedAt,
-            coverage: summary.coverage, search: builder.finish(token: token), parents: parents, metadata: metadata,
-            observations: observations, unreadablePaths: summary.unreadablePaths)
+            coverage: summary.coverage, search: search, parents: parents, encodedRecords: encoded,
+            unreadablePaths: summary.unreadablePaths)
     }
 
     static func referencedScan(root path: String, excluding storage: String, limit: Int, strict: Bool,
@@ -35,12 +45,13 @@ public enum DirectoryIndexer {
             try builder.append(name: $0, parent: $1, entry: $2)
         }
         guard recoveryPathEqual(summary.root, canonicalPath), inside(summary.root, reference.root) else { throw invalidIndex("reference scan root changed") }
-        return builder.finish(summary: summary)
+        return try builder.finish(summary: summary)
     }
 
     private static func walk(root path: String, excluding storage: String, limit: Int, strict: Bool,
                              additionalExclusions: [String] = [], allowUnreadableRoot: Bool = false,
                              traversal: Traversal = .bulk, foreground: Bool = false, progress: ((Int) -> Void)? = nil,
+                             appendPrepared: ParallelDirectoryScanner.PreparedAppend? = nil,
                              append: (String, UInt32, TreeEntry) throws -> Void) throws -> ScanSummary {
         guard limit > 0 else { throw SearchError.invalidRequest("--limit must be positive") }
         switch traversal {
@@ -48,7 +59,7 @@ public enum DirectoryIndexer {
             return try ParallelDirectoryScanner.walk(root: path, excluding: storage, limit: limit, strict: strict,
                 additionalExclusions: additionalExclusions, allowUnreadableRoot: allowUnreadableRoot,
                 workers: min(foreground ? 8 : 4, ProcessInfo.processInfo.activeProcessorCount),
-                foreground: foreground, progress: progress, append: append)
+                foreground: foreground, progress: progress, appendPrepared: appendPrepared, append: append)
         case .bulkSerial:
             return try BulkDirectoryScanner.walk(root: path, excluding: storage, limit: limit, strict: strict,
                 additionalExclusions: additionalExclusions, allowUnreadableRoot: allowUnreadableRoot,

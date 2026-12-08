@@ -580,6 +580,25 @@ final class IncrementalTests: XCTestCase {
         try put("after.docx")
         try waitFor(resident) { $0.lastError == nil && $0.manifest?.entryCount == 2 }
     }
+    func testNestedDeletionBurstUpdatesCountWithoutFullSweep() throws {
+        for i in 0..<64 { try put("batch/item-\(i).txt") }
+        try put("stable/keep.txt")
+        let resident = try ResidentIndex(store: store, root: root.path, limit: 1000, strict: false,
+            reconcileSeconds: 300, backgroundStartup: false, hooks: ResidentTestHooks(suppressNativeEvents: true))
+        defer { resident.stop() }
+        let scans = resident.status().fullScans
+        let held = try resident.view().0
+        try FileManager.default.removeItem(at: root.appendingPathComponent("batch"))
+        // Callback cardinality, rather than physical fixture size, triggered the bug.
+        resident.receive((0..<5000).map { FileEvent(path: root.path + "/batch/item-\($0).txt", flags: 0) })
+        try waitFor(resident) { $0.manifest?.entryCount == 2 && $0.incrementalBatches > 0 }
+        XCTAssertEqual(resident.status().fullScans, scans)
+        XCTAssertEqual(held.count, 67, "existing readers retain their original generation")
+        let live = try resident.view().0
+        XCTAssertEqual(Set((0..<live.count).map { live.path(at: $0) }),
+            [root.path + "/stable", root.path + "/stable/keep.txt"])
+        XCTAssertEqual(try store.load().manifest.entryCount, 2)
+    }
     func testEventOverflowReconcilesAndUnchangedSweepDoesNotCommit() throws {
         try put("old.docx")
         let resident = try ResidentIndex(store: store, root: root.path, reconcileSeconds: 300)

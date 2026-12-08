@@ -261,4 +261,181 @@ final class MappedBaseFormatTests: XCTestCase {
         input = try source(); input.records.removeLast()
         XCTAssertThrowsError(try MappedBaseFormat.stage(source: input, directory: directory, encoding: .flat))
     }
+    func testFilesystemCompressionRejectsPartialAndCorruptCopiesBeforeAdoption() throws {
+        guard FilesystemCompression.supports(directory) else { throw XCTSkip("Native compression requires APFS or HFS+") }
+        let count = 2500, prefix = String(repeating: "x", count: 2000)
+        let names = (0..<count).map { prefix + String(format: "-%06d.txt", $0) }
+        let input = try source(names: names, parents: [UInt32](repeating: .max, count: count), ids: (1...count).map(UInt64.init))
+        let file = try MappedBaseFormat.stage(source: input, directory: directory, encoding: .flat)
+        let before = try Data(contentsOf: file.url)
+        XCTAssertFalse(file.tryFilesystemCompression(digestRange: MappedBaseFormat.digestRange, copy: { _, target in
+            try Data().write(to: target); return true
+        }))
+        XCTAssertEqual(try Data(contentsOf: file.url), before)
+        XCTAssertFalse(file.tryFilesystemCompression(digestRange: MappedBaseFormat.digestRange, copy: { source, target in
+            try FileManager.default.createSymbolicLink(at: target, withDestinationURL: source); return true
+        }))
+        let corrupt = directory.appendingPathComponent(UUID().uuidString + ".corrupt")
+        defer { try? FileManager.default.removeItem(at: corrupt) }
+        var damaged = before; damaged[offset(.originalBytes, in: before)] ^= 1
+        try damaged.write(to: corrupt)
+        XCTAssertEqual(chmod(corrupt.path, 0o600), 0)
+        XCTAssertFalse(file.tryFilesystemCompression(digestRange: MappedBaseFormat.digestRange, copy: { _, target in
+            try FilesystemCompression.copy(corrupt, to: target)
+        }), "A matching embedded digest must not bypass recomputation of the complete logical payload")
+        XCTAssertEqual(try Data(contentsOf: file.url), before)
+        XCTAssertFalse(file.isFilesystemCompressed)
+        XCTAssertTrue(file.tryFilesystemCompression(digestRange: MappedBaseFormat.digestRange))
+        XCTAssertTrue(file.isFilesystemCompressed)
+        XCTAssertEqual(try Data(contentsOf: file.url), before)
+        let writer = try IndexWriter(directory: directory)
+        withExtendedLifetime(writer) { _ = writer.collectGarbage() }
+        var compressed = stat()
+        XCTAssertEqual(lstat(file.url.path, &compressed), 0)
+        XCTAssertNotEqual(compressed.st_flags & UInt32(UF_COMPRESSED), 0,
+                          "Inspecting an active stage must not expand its compressed inode before checking the lock")
+        let base = try MappedBaseFormat.decode(ReadOnlyMapping(url: file.url, expectedBytes: file.byteCount).bytes)
+        try FileManager.default.removeItem(at: file.url)
+        XCTAssertEqual(base.paths.search.name(at: count - 1), names[count - 1])
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).allSatisfy { !$0.hasSuffix(".emstage") })
+    }
+
+    func testIdleCompressionPreservesManifestReadersAndRejectsSupersededBases() throws {
+        guard FilesystemCompression.supports(directory, cloning: true) else { throw XCTSkip("Idle compression requires APFS clones") }
+        let count = 20_000, prefix = String(repeating: "x", count: 150)
+        let names = (0..<count).map { prefix + String(format: "-%06d.txt", $0) }
+        let input = try source(names: names, parents: [UInt32](repeating: .max, count: count), ids: (1...count).map(UInt64.init))
+        func generation(_ number: UInt64) -> Source {
+            Source(count: input.count, token: SnapshotToken(generation: number), stableSession: input.stableSession,
+                   nextStableID: input.nextStableID + number, searchColumns: input.searchColumns, records: input.records)
+        }
+        let writer = try IndexWriter(directory: directory.appendingPathComponent("db"))
+        let storage = writer.canonical, store = PersistentIndexStore(directory: writer.canonical)
+        let root = storage.deletingLastPathComponent().appendingPathComponent("files")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let original = try writer.commitMapped(source: generation(1), root: root.path, coverage: ScanCoverage(),
+                                               startedAt: Date(), recovery: nil)
+        let held = try XCTUnwrap(original.mappedSnapshot)
+        let oldQuery = try held.query(SearchRequest(literal: "")), oldIDs = oldQuery.allEntryIDs()
+        let path = storage.appendingPathComponent(original.manifest.segment)
+        var info = stat()
+        XCTAssertEqual(lstat(path.path, &info), 0)
+        XCTAssertEqual(info.st_flags & UInt32(UF_COMPRESSED), 0, "Initial publication must skip compression")
+        let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+        let prepared = try XCTUnwrap(PreparedStorageCompression(manifest: original.manifest, directory: storage,
+                                                               control: CompressionControl()))
+        XCTAssertEqual(lstat(path.path, &info), 0)
+        XCTAssertEqual(info.st_flags & UInt32(UF_COMPRESSED), 0, "Preparation must not modify the live inode")
+        // Commit a real create while the old base's compressed replacement is
+        // held. Installing storage must replay this tail and keep its IDs.
+        let created = root.appendingPathComponent("created-after-preparation.txt")
+        try Data("new".utf8).write(to: created)
+        var tree = try store.loadTree().tree
+        _ = try tree.refresh(paths: [created.path], limit: count + 10)
+        let updated = try writer.commitPaged(previous: held, replacement: tree,
+            changes: DeltaSegment.changes(in: tree, paths: tree.changedPaths), token: writer.nextToken())
+        let newIDs = try updated.query(SearchRequest(literal: "")).allEntryIDs()
+        let manifestBytes = try encoder.encode(store.status())
+        let installed = try XCTUnwrap(writer.installStorageCompression(prepared))
+        _ = writer.collectGarbage()
+        XCTAssertEqual(try encoder.encode(store.status()), manifestBytes)
+        XCTAssertEqual(lstat(path.path, &info), 0)
+        XCTAssertNotEqual(info.st_flags & UInt32(UF_COMPRESSED), 0)
+        XCTAssertLessThan(info.st_blocks * 512, info.st_size * 85 / 100)
+        XCTAssertNil(try writer.installStorageCompression(prepared), "An already-replaced source inode is stale")
+        XCTAssertEqual(held.pages.last?.search.name(at: held.pages.last!.search.count - 1), names.last)
+        let restored = try XCTUnwrap(installed.restored?.mappedSnapshot)
+        XCTAssertEqual(restored.count, held.count + 1)
+        XCTAssertEqual(restored.identitySession, held.identitySession)
+        XCTAssertNotNil(restored.address(atPath: created.path))
+        XCTAssertEqual(try restored.query(SearchRequest(literal: "")).allEntryIDs(), newIDs)
+        XCTAssertEqual(oldQuery.allEntryIDs(), oldIDs)
+        let second = try writer.commitMapped(source: generation(3), root: root.path, coverage: ScanCoverage(),
+                                            startedAt: Date(), recovery: nil)
+        let stale = try XCTUnwrap(PreparedStorageCompression(manifest: second.manifest, directory: storage,
+                                                            control: CompressionControl()))
+        let newest = try writer.commitMapped(source: generation(4), root: root.path, coverage: ScanCoverage(),
+                                            startedAt: Date(), recovery: nil)
+        XCTAssertNil(try writer.installStorageCompression(stale))
+        XCTAssertEqual(try store.status().token, newest.manifest.token)
+    }
+
+    func testStreamingCompressionRejectsCancelledExpiredAndUnsafeCopies() throws {
+        let source = directory.appendingPathComponent("input"), target = directory.appendingPathComponent("output")
+        let bytes = Data(repeating: 65, count: 131_072)
+        try bytes.write(to: source)
+        let cancelled = CompressionControl(); cancelled.cancel()
+        XCTAssertTrue(cancelled.isStopping)
+        XCTAssertFalse(cancelled.copy(source, to: target))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+        let active = CompressionControl()
+        XCTAssertFalse(active.copy(source, to: target, timeoutMilliseconds: 0))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+        try Data("keep".utf8).write(to: target)
+        XCTAssertFalse(active.copy(source, to: target))
+        XCTAssertEqual(try Data(contentsOf: target), Data("keep".utf8))
+        try FileManager.default.removeItem(at: target)
+        try FileManager.default.createSymbolicLink(at: target, withDestinationURL: source)
+        XCTAssertFalse(active.copy(source, to: target))
+        XCTAssertEqual(try Data(contentsOf: source), bytes)
+        try FileManager.default.removeItem(at: target)
+        let alias = directory.appendingPathComponent("input-alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: source)
+        XCTAssertFalse(active.copy(alias, to: target))
+        XCTAssertFalse(active.copy(directory, to: target))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+    }
+
+    func testShutdownInterruptsAnActiveStreamingCopyAndPreservesItsSource() throws {
+        guard FilesystemCompression.supports(directory) else { throw XCTSkip("Native compression requires APFS or HFS+") }
+        let source = directory.appendingPathComponent("large-input"), target = directory.appendingPathComponent("partial-output")
+        XCTAssertTrue(FileManager.default.createFile(atPath: source.path, contents: nil))
+        let writer = try FileHandle(forWritingTo: source)
+        let chunk = Data(repeating: 65, count: 65_536)
+        for _ in 0..<1024 { try writer.write(contentsOf: chunk) }
+        try writer.close()
+        let control = CompressionControl(), cancelled = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            let deadline = Date().addingTimeInterval(2)
+            while Date() < deadline {
+                var info = stat()
+                if lstat(target.path, &info) == 0 {
+                    control.cancel(); cancelled.signal(); return
+                }
+                Thread.sleep(forTimeInterval: 0.001)
+            }
+        }
+        let began = Date()
+        XCTAssertFalse(control.copy(source, to: target))
+        XCTAssertEqual(cancelled.wait(timeout: .now() + 3), .success)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 2)
+        XCTAssertTrue(control.isStopping)
+        var info = stat()
+        XCTAssertEqual(lstat(source.path, &info), 0)
+        XCTAssertEqual(info.st_size, 64 * 1024 * 1024)
+        let reader = try FileHandle(forReadingFrom: source)
+        XCTAssertEqual(try reader.read(upToCount: chunk.count), chunk)
+        try reader.seek(toOffset: UInt64(info.st_size) - UInt64(chunk.count))
+        XCTAssertEqual(try reader.read(upToCount: chunk.count), chunk)
+        try reader.close()
+        let next = directory.appendingPathComponent("after-shutdown")
+        XCTAssertFalse(control.copy(source, to: next))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: next.path))
+        try FileManager.default.removeItem(at: target)
+        // The OS disk writer's fast-fatal path can leak its output descriptor.
+        // Exercise repeated mid-stream timeouts, not only preflight cancellation.
+        let descriptors = try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count
+        let timed = CompressionControl()
+        var partialCopies = 0
+        for _ in 0..<4 {
+            XCTAssertFalse(timed.copy(source, to: target, timeoutMilliseconds: 5))
+            if FileManager.default.fileExists(atPath: target.path) {
+                partialCopies += 1
+                try FileManager.default.removeItem(at: target)
+            }
+        }
+        XCTAssertGreaterThan(partialCopies, 0, "The deadline must interrupt actual output, not only preflight")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count, descriptors)
+    }
+
 }

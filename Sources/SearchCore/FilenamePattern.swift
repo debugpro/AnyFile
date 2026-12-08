@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CSearchKernels
 
 /// Plain text is a substring. An unescaped * or ? switches to a whole-name glob.
 /// Matching uses the index's NFC/lowercase keys; ? consumes one Unicode scalar.
@@ -9,7 +10,12 @@ public struct FilenamePattern: Equatable {
     public let isGlob: Bool
     /// Every match must contain this literal, so the existing SIMD engine can prefilter.
     public let candidate: String
-    private let candidateBytes: [UInt8]
+    let candidateBytes: [UInt8]
+    private let kernelMode: Int32
+    private let kernelBytes: [UInt8]
+    private let prefixLength: Int
+    private let requiredScalars: Int
+    private let exactScalarCount: Bool
     public var matchesEveryName: Bool { !isGlob ? candidateBytes.isEmpty : tokens.count == 1 && tokens[0] == Self.star }
 
     public init(_ text: String) {
@@ -32,6 +38,49 @@ public struct FilenamePattern: Equatable {
         tokens = parsed; isGlob = glob
         candidateBytes = glob ? longest : parsed.map { UInt8($0) }
         candidate = String(decoding: candidateBytes, as: UTF8.self)
+        let stars = parsed.indices.filter { parsed[$0] == Self.star }
+        let firstWildcard = parsed.firstIndex { $0 >= 256 }, lastWildcard = parsed.lastIndex { $0 >= 256 }
+        let gap: Range<Int>?
+        if let first = firstWildcard, let last = lastWildcard,
+           parsed[first...last].allSatisfy({ $0 >= 256 }), parsed[first...last].contains(Self.any) {
+            gap = first..<last + 1
+        } else { gap = nil }
+        requiredScalars = gap.map { parsed[$0].filter { $0 == Self.any }.count } ?? 0
+        exactScalarCount = gap.map { !parsed[$0].contains(Self.star) } ?? false
+        if let gap {
+            kernelMode = 5; kernelBytes = parsed.filter { $0 < 256 }.map(UInt8.init); prefixLength = gap.lowerBound
+        } else if !glob || parsed == [Self.star] {
+            kernelMode = 0; kernelBytes = candidateBytes; prefixLength = 0
+        } else if !parsed.contains(Self.any), stars.count == 1 {
+            let star = stars[0]
+            if star == parsed.count - 1 {
+                kernelMode = 1; kernelBytes = candidateBytes; prefixLength = 0
+            } else if star == 0 {
+                kernelMode = 2; kernelBytes = candidateBytes; prefixLength = 0
+            } else {
+                kernelMode = 3; kernelBytes = parsed.filter { $0 < 256 }.map(UInt8.init); prefixLength = star
+            }
+        } else if !parsed.contains(Self.any), stars.count == 2, stars[0] == 0, stars[1] == parsed.count - 1 {
+            kernelMode = 0; kernelBytes = candidateBytes; prefixLength = 0
+        } else {
+            kernelMode = 4; kernelBytes = candidateBytes; prefixLength = 0
+        }
+    }
+
+    /// Borrows the compiled plan once across a synchronous native scan. Worker
+    /// threads finish before any token/literal buffer can leave this scope.
+    static func withKernelPattern<R>(_ pattern: FilenamePattern?,
+        _ body: (UnsafePointer<EMFilenamePattern>?) throws -> R) rethrows -> R {
+        guard let pattern else { return try body(nil) }
+        return try pattern.kernelBytes.withUnsafeBufferPointer { bytes in
+            try pattern.tokens.withUnsafeBufferPointer { tokens in
+                var native = EMFilenamePattern(mode: pattern.kernelMode, literal: bytes.baseAddress,
+                    literal_len: bytes.count, prefix_len: pattern.prefixLength,
+                    tokens: tokens.baseAddress, token_count: tokens.count,
+                    required_scalars: pattern.requiredScalars, exact_scalars: pattern.exactScalarCount ? 1 : 0)
+                return try withUnsafePointer(to: &native) { try body($0) }
+            }
+        }
     }
 
     /// Any necessary literal of the new pattern can prove a prior plain-text
@@ -67,46 +116,20 @@ public struct FilenamePattern: Equatable {
             return matches(snapshot: value.source, row: value.row)
         }
         let start = Int(snapshot.offsets[snapshot.offsets.startIndex + row]), end = Int(snapshot.offsets[snapshot.offsets.startIndex + row + 1])
-        if !isGlob {
-            return snapshot.keys.withUnsafeBufferPointer { bytes in
-                candidateBytes.withUnsafeBufferPointer { literalContains(UnsafeBufferPointer(rebasing: bytes[start..<end]), $0) }
-            }
+        return snapshot.keys.withUnsafeBufferPointer { bytes in
+            matchesBytes(UnsafeBufferPointer(rebasing: bytes[start..<end]))
         }
-        return matchesKey(snapshot.keys[start..<end])
     }
 
     public func matches(name: String) -> Bool {
         let key = Array(normalizedSearchKey(name).utf8)
-        if !isGlob {
-            return key.withUnsafeBufferPointer { bytes in
-                candidateBytes.withUnsafeBufferPointer { literalContains(bytes, $0) }
-            }
-        }
-        return matchesKey(key[...])
+        return key.withUnsafeBufferPointer(matchesBytes)
     }
 
-    private func matchesKey<C: RandomAccessCollection>(_ key: C) -> Bool where C.Element == UInt8, C.Index == Int {
-        // Plain-text candidates were already checked by the SIMD engine.
-        if !isGlob { return true }
-        var position = key.startIndex, token = 0, starToken: Int?, retry = position
-        func nextScalar(_ index: Int) -> Int {
-            var end = index + 1
-            while end < key.endIndex && key[end] & 0xc0 == 0x80 { end += 1 }
-            return end
+    private func matchesBytes(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        Self.withKernelPattern(self) { native in
+            em_filename_matches(bytes.baseAddress, bytes.count, native, 1, nil) == 1
         }
-        while position < key.endIndex {
-            if token < tokens.count, tokens[token] == Self.star {
-                starToken = token; token += 1; retry = position
-            } else if token < tokens.count, tokens[token] == Self.any {
-                position = nextScalar(position); token += 1
-            } else if token < tokens.count, tokens[token] == UInt16(key[position]) {
-                position += 1; token += 1
-            } else if let star = starToken, retry < key.endIndex {
-                retry = nextScalar(retry); position = retry; token = star + 1
-            } else { return false }
-        }
-        while token < tokens.count && tokens[token] == Self.star { token += 1 }
-        return token == tokens.count
     }
 }
 

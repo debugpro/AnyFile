@@ -20,7 +20,7 @@ final class ReferencedScanTests: XCTestCase {
     private func compact(_ scan: ScannedIndex, _ reference: EntryTable) throws -> ReferencedScan {
         var b = ReferencedScanBuilder(reference: reference)
         try DirectoryScan.full(scan).forEachRow { try b.append(name: $0, parent: $1, entry: $2) }
-        return b.finish(summary: DirectoryScan.full(scan).summary)
+        return try b.finish(summary: DirectoryScan.full(scan).summary)
     }
     func testUnchangedRowsBorrowImmutableRecordsAndMergeIntoDifferentCoordinates() throws {
         let source = try full([("dir", .max, entry(1, directory: true)), ("é", 0, entry(2)),

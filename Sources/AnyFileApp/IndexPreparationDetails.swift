@@ -1,5 +1,5 @@
 import Foundation
-import FileIndex
+import AnyFileProtocol
 
 enum IndexPreparationDetails {
     static func lines(for status: ResidentStatus?) -> [String] {

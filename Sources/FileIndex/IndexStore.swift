@@ -22,12 +22,12 @@ struct PreparedCompaction {
     let mapped: ValidatedMappedBase?
     init(_ snapshot: PagedFileIndexSnapshot, directory: URL, profile: (([String: Double]) -> Void)? = nil) throws {
         token = snapshot.manifest.token; root = snapshot.manifest.root; count = snapshot.count
-        if snapshot.manifest.formatVersion == 4 {
+        if snapshot.manifest.usesMappedBase {
             let began = monotonicMilliseconds()
             guard let identities = snapshot.identities else { throw invalidIndex("mapped compaction missing identities") }
             let source = try MappedBaseSourceAdapter(pages: snapshot.pages, identities: identities, root: root, token: token)
             let adaptedAt = monotonicMilliseconds()
-            file = try MappedBaseFormat.stage(source: source, directory: directory)
+            file = try MappedBaseFormat.stage(source: source, directory: directory, compress: true)
             let writtenAt = monotonicMilliseconds()
             mapped = try MappedBaseFormat.decode(ReadOnlyMapping(url: file.url, expectedBytes: file.byteCount).bytes)
             profile?(["mappedAdapter": adaptedAt - began, "mappedWriteAndSync": writtenAt - adaptedAt,
@@ -82,14 +82,14 @@ public final class PersistentIndexStore {
     /// Internal seam to pause a reader after manifest capture for reclamation tests.
     func load(afterManifest: (IndexManifest) throws -> Void) throws -> FileIndexSnapshot {
         try withBaseMapping(afterManifest: afterManifest) { manifest, mapping in
-            if manifest.formatVersion == 4 {
+            if manifest.usesMappedBase {
                 return try restoreMapped(manifest: manifest, base: MappedBaseFormat.decode(mapping.bytes)).mappedSnapshot!.materialized()
             }
             let base = try decodeLegacy(mapping.bytes, manifest: manifest)
             guard manifest.deltas != nil else { return base.materialized() }
             let tree = try replayTree(base: base, manifest: manifest)
             let packed = try tree.pack(token: manifest.token, startedAt: manifest.startedAt)
-            return FileIndexSnapshot(manifest: manifest, search: packed.search, parents: packed.parents, metadata: packed.metadata)
+            return FileIndexSnapshot(manifest: manifest, search: packed.search, parents: packed.parents, metadata: packed.metadata.materialized)
         }
     }
 
@@ -98,7 +98,7 @@ public final class PersistentIndexStore {
                   afterManifest: (IndexManifest) throws -> Void = { _ in }) throws -> RestoredIndex {
         let began = monotonicMilliseconds()
         return try withBaseMapping(afterManifest: afterManifest) { manifest, mapping in
-            if manifest.formatVersion == 4 {
+            if manifest.usesMappedBase {
                 var stages = ["mappedOpen": monotonicMilliseconds() - began]
                 let base = try MappedBaseFormat.decode(mapping.bytes, profile: { stages.merge($0) { _, new in new } })
                 let result = try restoreMapped(manifest: manifest, base: base, profile: { stages.merge($0) { _, new in new } })
@@ -127,7 +127,7 @@ public final class PersistentIndexStore {
                        profile: (([String: Double]) -> Void)? = nil) throws -> RestoredIndex {
         let began = monotonicMilliseconds()
         let reference = manifest.base ?? BaseSegmentReference(token: manifest.token, entryCount: manifest.entryCount)
-        guard manifest.formatVersion == 4, base.token == reference.token, base.count == reference.entryCount else {
+        guard manifest.usesMappedBase, base.token == reference.token, base.count == reference.entryCount else {
             throw invalidIndex("mapped base manifest generation mismatch")
         }
         var tree = try IncrementalTree(manifest: manifest, base: base, storage: directory.path)
@@ -188,7 +188,20 @@ public final class PersistentIndexStore {
             queryBaseManifest = head
             queryMs += monotonicMilliseconds() - queryBegan
         }
-        for (index, delta) in deltas.enumerated() {
+        // Packs map once, then lend slices to the existing identity validator.
+        // The same query batching and memory limits apply across pack boundaries.
+        let openBegan = monotonicMilliseconds()
+        var frames: [DeltaPack.Frame] = []
+        let journal = try deltas.contains(where: \.isJournaled) ?
+            ManifestDatabase(path: directory.appendingPathComponent("manifest.sqlite").path, writable: false) : nil
+        for delta in deltas {
+            let bytes = try delta.isJournaled ? journal!.delta(delta) :
+                ReadOnlyMapping(url: directory.appendingPathComponent(delta.file), expectedBytes: delta.bytes).bytes
+            frames.append(contentsOf: try DeltaPack.frames(bytes, reference: delta))
+        }
+        mapMs += monotonicMilliseconds() - openBegan
+        for frame in frames {
+            let delta = frame.reference
             let combineQuery = delta.bytes > 0 && delta.bytes <= queryBatchByteLimit
             if !combineQuery || delta.bytes > queryBatchByteLimit - pendingBytes {
                 // Flush before applying the next identity transition: entries
@@ -196,21 +209,20 @@ public final class PersistentIndexStore {
                 try flushQueries()
             }
             let deltaBegan = monotonicMilliseconds()
-            let mapping = try ReadOnlyMapping(url: directory.appendingPathComponent(delta.file), expectedBytes: delta.bytes)
             let mappedAt = monotonicMilliseconds()
-            try IdentityDelta.apply(mapping.bytes, reference: delta, to: &tree, identities: &identities)
+            try IdentityDelta.apply(frame.bytes, reference: delta, to: &tree, identities: &identities)
             let appliedAt = monotonicMilliseconds()
             if queryNeedsRebuild {
                 // Identity replay still validates every transaction. No query
                 // view is published until restore finishes, so a required full
                 // traversal can use the final tree regardless of batch bounds.
                 if deferredRepair != nil,
-                   try !IdentityDelta.visitQueryPathsAfterValidation(mapping.bytes, {
+                   try !IdentityDelta.visitQueryPathsAfterValidation(frame.bytes, {
                        deferredRepair!.add(relative: $0, subtree: $1)
                    }) { deferredRepair = nil }
             } else if combineQuery {
                 pendingBytes += delta.bytes
-                if let changes = try IdentityDelta.queryChangesAfterValidation(mapping.bytes) {
+                if let changes = try IdentityDelta.queryChangesAfterValidation(frame.bytes) {
                     for change in changes {
                         if let index = pendingQueries.index(forKey: change.relativePath),
                            !recoveryPathEqual(pendingQueries[index].key, change.relativePath) { pendingAliases = true }
@@ -219,14 +231,14 @@ public final class PersistentIndexStore {
                 } else {
                     // A compressed move may cover arbitrarily many paths.
                     // Keep no expanded path set; rebuild once at the end.
-                    try deferQueries(mapping.bytes)
+                    try deferQueries(frame.bytes)
                 }
-            } else if let changes = try IdentityDelta.queryChangesAfterValidation(mapping.bytes) {
+            } else if let changes = try IdentityDelta.queryChangesAfterValidation(frame.bytes) {
                 let prior = PagedFileIndexSnapshot(manifest: head, pages: pages, memoryUpdate: report)
                 let updated = try prior.applying(changes, root: manifest.root, entries: tree.entries)
                 pages = updated.pages; report = updated.report
             } else {
-                try deferQueries(mapping.bytes)
+                try deferQueries(frame.bytes)
             }
             mapMs += mappedAt - deltaBegan
             identityMs += appliedAt - mappedAt
@@ -234,7 +246,7 @@ public final class PersistentIndexStore {
             head = IndexManifest(formatVersion: 4, token: delta.token, root: manifest.root,
                 startedAt: manifest.startedAt, completedAt: manifest.completedAt, entryCount: delta.entryCount,
                 coverage: manifest.coverage, segment: manifest.segment, segmentBytes: manifest.segmentBytes,
-                normalization: manifest.normalization, base: reference, deltas: Array(manifest.deltas!.prefix(index + 1)))
+                normalization: manifest.normalization)
             if !combineQuery && !queryNeedsRebuild { queryBaseManifest = head }
         }
         if queryNeedsRebuild {
@@ -312,7 +324,7 @@ public final class PersistentIndexStore {
     @discardableResult
     public func compact() throws -> (manifest: IndexManifest, reclamation: ReclamationReport) {
         let writer = try IndexWriter(directory: directory)
-        if try status().formatVersion == 4 {
+        if try status().usesMappedBase {
             let loaded = try loadTree()
             guard let snapshot = loaded.mappedSnapshot, let identities = snapshot.identities else {
                 throw invalidIndex("mapped compaction missing publication")
@@ -360,6 +372,8 @@ final class IndexWriter {
     private let lock: Int32
     private let database: ManifestDatabase
     private(set) var lastWrite: StorageWriteReport?
+    private(set) var lastUsedDirectTreeSource = false
+    var deltaPackBoundary: SnapshotToken?
     init(directory: URL) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard let resolved = realpath(directory.path, nil) else { throw posixError("Resolve index directory") }
@@ -387,7 +401,7 @@ final class IndexWriter {
     /// Explicit compatibility export. Resident recovery uses the mapped snapshot
     /// directly and never constructs these full-path records.
     func recovery(profile: (([String: Double]) -> Void)? = nil) throws -> (RecoveryState, [IdentityRecord])? {
-        guard try database.current()?.formatVersion == 4 else { return try database.recovery(profile: profile) }
+        guard try database.current()?.usesMappedBase == true else { return try database.recovery(profile: profile) }
         guard let state = try database.recoveryHeader() else { return nil }
         let began = monotonicMilliseconds()
         let loaded = try mappedRecovery(expected: state)
@@ -417,7 +431,7 @@ final class IndexWriter {
     func restoreIdentities(state: RecoveryState, tree: inout IncrementalTree,
                            profile: (([String: Double]) -> Void)? = nil,
                            report: ((IdentityBindingReport) -> Void)? = nil) throws -> EntryIdentities {
-        guard try database.current()?.formatVersion == 4 else {
+        guard try database.current()?.usesMappedBase == true else {
             return try database.restoreIdentities(state: state, tree: &tree, profile: profile, report: report)
         }
         let began = monotonicMilliseconds(), loaded = try mappedRecovery(expected: state)
@@ -438,7 +452,7 @@ final class IndexWriter {
         try database.execute("BEGIN IMMEDIATE")
         do {
             guard try database.current()?.token == state.token else { throw invalidIndex("checkpoint has a stale snapshot") }
-            try database.replaceRecovery(RecoveryUpdate(state: state), storeIdentities: database.current()?.formatVersion != 4)
+            try database.replaceRecovery(RecoveryUpdate(state: state), storeIdentities: database.current()?.usesMappedBase != true)
             try checkpoint(.beforeCommit); try database.execute("COMMIT")
         } catch { try? database.execute("ROLLBACK"); throw error }
         try checkpoint(.afterCommit)
@@ -454,7 +468,7 @@ final class IndexWriter {
             throw invalidIndex("incremental commit has a stale parent")
         }
         let changes = DeltaSegment.changes(from: previous, to: replacement)
-        if current.formatVersion == 4 {
+        if current.usesMappedBase {
             guard let snapshot = try PersistentIndexStore(directory: canonical).loadTree().mappedSnapshot else {
                 throw invalidIndex("mapped incremental commit missing publication")
             }
@@ -481,17 +495,44 @@ final class IndexWriter {
                            changedEntries: changes.count, checkpoint: checkpoint)
     }
 
+    private enum ExactMappedDeltaDecision {
+        case compaction
+        case delta(EncodedDelta)
+    }
+    private struct DeferredMappedDelta {
+        let identities: EntryIdentities
+        let recovery: RecoveryUpdate?
+        let encoded: EncodedDelta
+    }
+    /// Counted eligible compaction does not create encoded payload bytes. Keep
+    /// the plan/tally/validation in a noninlined scope, draining encoder-only
+    /// Foundation temporaries before staging a direct base. Compatibility
+    /// fallbacks may still encode first; their Data also dies in this scope.
+    /// A small delta result keeps its Data alive normally outside the pool.
+    @inline(never) private func exactMappedDeltaDecision(_ changes: some DeltaBatch,
+        previous: PagedFileIndexSnapshot, identities: EntryIdentities,
+        token: SnapshotToken, current: IndexManifest) throws -> ExactMappedDeltaDecision {
+        return try autoreleasepool { () throws -> ExactMappedDeltaDecision in
+            switch try IdentityDelta.encodeOrCompact(changes, previous: previous, identities: identities, token: token,
+                compactWhen: { CompactionPolicy.requiresCompaction(current, adding: $0) }) {
+            case .compaction: return .compaction
+            case let .delta(encoded): return .delta(encoded)
+            }
+        }
+    }
+
     /// Resident fast path: prepare shared memory pages and persist the exact changed paths.
     /// Disk compaction streams existing pages without a flattened snapshot.
     func commitPaged(previous: PagedFileIndexSnapshot, replacement: IncrementalTree, changes: some DeltaBatch,
                      token: SnapshotToken, startedAt: Date = Date(),
                      position: RecoveryPosition? = nil,
                      checkpoint: (CommitPoint) throws -> Void = { _ in }) throws -> PagedFileIndexSnapshot {
+        lastUsedDirectTreeSource = false
         guard let current = try database.current(), current.token == previous.manifest.token,
               current.root == replacement.root, current.token.generation < UInt64.max,
               token.generation == current.token.generation + 1 else { throw invalidIndex("paged commit has a stale parent") }
         let mappedRecovery: RecoveryState?
-        if current.formatVersion == 4 {
+        if current.usesMappedBase {
             guard let prior = previous.identities, prior.token == current.token else {
                 throw invalidIndex("mapped update identity generation mismatch")
             }
@@ -505,21 +546,97 @@ final class IndexWriter {
         } else { mappedRecovery = nil }
         do {
             var changed = Set<String>()
+            let packed = changes.count >= 4096 ? try CanonicalPathUniqueness(expectedCount: changes.count) : nil
             var validatedParents = Set<UInt32>()
             for index in changes.indices {
                 let path = changes.fullPath(at: index, root: replacement.root)
-                guard changes.validPath(at: index), changed.insert(path).inserted else {
+                guard changes.validPath(at: index) else {
                     throw invalidIndex("invalid or duplicate paged change path")
                 }
+                let unique: Bool
+                if let packed {
+                    unique = try packed.insert(path, ordinal: index) {
+                        changes.fullPath(at: $0, root: replacement.root)
+                    }
+                } else { unique = changed.insert(path).inserted }
+                guard unique else { throw invalidIndex("invalid or duplicate paged change path") }
                 guard changes.entry(at: index) != nil else { continue }
                 try replacement.entries.validateParents(of: path, validated: &validatedParents)
             }
         }
+        // Only a concrete complete coordinate batch proves that the immutable
+        // final table includes every change. Keep arbitrary/incomplete/wrapped
+        // batches on the established page validation path.
+        var knownCompactionDecision: Bool?
+        var canDeferQueryPages = false
+        if current.usesMappedBase, changes.count >= 4096, let priorIDs = previous.identities,
+           previous.count == priorIDs.entryTable.count, previous.manifest.entryCount == previous.count,
+           previous.pages.allSatisfy({ $0.entries.lineage == priorIDs.lineage }),
+           CanonicalTreeMappedSource.hasStructuralChanges(changes, before: priorIDs.entryTable,
+                after: replacement.entries, root: replacement.root) {
+            let compact = CompactionPolicy.requiresCompaction(current, adding: 0) ||
+                IdentityDelta.uncompressedByteLowerBound(changes).map({ CompactionPolicy.requiresCompaction(current, adding: $0) }) == true
+            knownCompactionDecision = compact
+            if compact {
+                var ids = try priorIDs.applying(changes, root: replacement.root, entries: replacement.entries)
+                ids.setToken(token)
+                let state: RecoveryState?
+                if let position { state = position.state(token: token, identities: ids) }
+                else if let old = mappedRecovery {
+                    guard old.token == current.token, old.session == ids.session else {
+                        throw invalidIndex("mapped update recovery mismatch")
+                    }
+                    state = RecoveryState(token: token, session: ids.session, nextID: ids.nextID,
+                        binding: old.binding, eventID: old.eventID, lastFullScan: old.lastFullScan,
+                        hostScope: old.hostScope, volumeCheckpoint: old.volumeCheckpoint)
+                } else { state = nil }
+                let source = try CanonicalTreeMappedSource(entries: replacement.entries, identities: ids, token: token)
+                let result = try commitMapped(source: source, root: replacement.root, coverage: replacement.coverage,
+                    startedAt: startedAt, recovery: state, mode: "compaction", checkpoint: checkpoint).mappedSnapshot!
+                lastUsedDirectTreeSource = true
+                return result
+            }
+            // The concrete batch above owns both exact immutable views. A
+            // record hint, forwarded witness or incomplete/path batch cannot
+            // authorize skipping candidate-page validation. Check publication
+            // shape as well before deferring it until the encoded-size decision.
+            canDeferQueryPages = current.entryCount == previous.count &&
+                recoveryPathEqual(previous.manifest.root, replacement.root) &&
+                priorIDs.lineage == replacement.entries.lineage
+        }
+        var deferred: DeferredMappedDelta?
+        if canDeferQueryPages, let priorIDs = previous.identities {
+            var ids = try priorIDs.applying(changes, root: replacement.root, entries: replacement.entries)
+            ids.setToken(token)
+            let state: RecoveryState?
+            if let position { state = position.state(token: token, identities: ids) }
+            else if let old = mappedRecovery {
+                guard old.token == current.token, old.session == ids.session else {
+                    throw invalidIndex("mapped update recovery mismatch")
+                }
+                state = RecoveryState(token: token, session: ids.session, nextID: ids.nextID,
+                    binding: old.binding, eventID: old.eventID, lastFullScan: old.lastFullScan,
+                    hostScope: old.hostScope, volumeCheckpoint: old.volumeCheckpoint)
+            } else { state = nil }
+            switch try exactMappedDeltaDecision(changes, previous: previous, identities: ids, token: token, current: current) {
+            case .compaction:
+                let source = try CanonicalTreeMappedSource(entries: replacement.entries, identities: ids, token: token)
+                let result = try commitMapped(source: source, root: replacement.root, coverage: replacement.coverage,
+                    startedAt: startedAt, recovery: state, mode: "compaction", checkpoint: checkpoint).mappedSnapshot!
+                lastUsedDirectTreeSource = true
+                return result
+            case .delta(let encoded):
+                deferred = DeferredMappedDelta(identities: ids, recovery: state.map { RecoveryUpdate(state: $0) }, encoded: encoded)
+            }
+        }
         let candidate = try previous.applying(changes, root: replacement.root, entries: replacement.entries)
-        var identities = try previous.identities?.applying(changes, root: replacement.root, entries: replacement.entries)
-        identities?.setToken(token)
+        var identities: EntryIdentities?
         let recovery: RecoveryUpdate?
-        if current.formatVersion == 4 {
+        if let deferred {
+            identities = deferred.identities; recovery = deferred.recovery
+        } else if current.usesMappedBase {
+            identities = try previous.identities?.applying(changes, root: replacement.root, entries: replacement.entries)
+            identities?.setToken(token)
             guard let identities else { throw invalidIndex("mapped update missing identities") }
             if let position { recovery = RecoveryUpdate(state: position.state(token: token, identities: identities)) }
             else if let old = mappedRecovery {
@@ -529,25 +646,31 @@ final class IndexWriter {
                     lastFullScan: old.lastFullScan, hostScope: old.hostScope, volumeCheckpoint: old.volumeCheckpoint))
             } else { recovery = nil }
         } else {
+            identities = try previous.identities?.applying(changes, root: replacement.root, entries: replacement.entries)
+            identities?.setToken(token)
             recovery = try identities.flatMap { ids in try position.map { try RecoveryUpdate.delta(token: token, changes: changes,
                 previous: previous.identities!, identities: ids, entries: replacement.entries, position: $0) } }
         }
         guard candidate.pages.reduce(0, { $0 + $1.paths.count }) == replacement.entries.count else { throw invalidIndex("paged change count mismatch") }
-        if current.formatVersion == 4,
-           CompactionPolicy.requiresCompaction(current, adding: 0) ||
-            IdentityDelta.uncompressedByteLowerBound(changes).map({ CompactionPolicy.requiresCompaction(current, adding: $0) }) == true {
+        if current.usesMappedBase,
+           knownCompactionDecision ?? (CompactionPolicy.requiresCompaction(current, adding: 0) ||
+            IdentityDelta.uncompressedByteLowerBound(changes).map({ CompactionPolicy.requiresCompaction(current, adding: $0) }) == true) {
             return try commitMapped(pages: candidate.pages, identities: identities!, root: replacement.root,
                 coverage: replacement.coverage, token: token, startedAt: startedAt, recovery: recovery?.state,
                 mode: "compaction", checkpoint: checkpoint).mappedSnapshot!
         }
-        let encoded = try current.formatVersion == 4 ?
-            IdentityDelta.encode(changes, previous: previous, identities: identities!, token: token) :
-            SubtreeDelta.encode(changes, previous: previous, identities: identities, token: token)
+        let encoded: EncodedDelta
+        if let deferred { encoded = deferred.encoded }
+        else {
+            encoded = try current.usesMappedBase ?
+                IdentityDelta.encode(changes, previous: previous, identities: identities!, token: token) :
+                SubtreeDelta.encode(changes, previous: previous, identities: identities, token: token)
+        }
         let bytes = encoded.data
         let existing = current.deltas ?? []
         let manifest: IndexManifest
         if CompactionPolicy.requiresCompaction(current, adding: bytes.count) {
-            if current.formatVersion == 4 {
+            if current.usesMappedBase {
                 return try commitMapped(pages: candidate.pages, identities: identities!, root: replacement.root,
                     coverage: replacement.coverage, token: token, startedAt: startedAt, recovery: recovery?.state,
                     mode: "compaction", checkpoint: checkpoint).mappedSnapshot!
@@ -563,16 +686,38 @@ final class IndexWriter {
                 changedEntries: replacement.entries.count, recovery: recovery, checkpoint: checkpoint)
         } else {
             let name = token.identity.uuidString + ".emdelta"
-            try publishFile(bytes, name: name)
+            let journaled = CompactionPolicy.packsDeltas(current) && bytes.count <= 65_536
+            if !journaled { try publishFile(bytes, name: name) }
             let reference = DeltaReference(file: name, bytes: bytes.count, parent: current.token, token: token,
-                changeCount: encoded.operations, entryCount: replacement.entries.count)
-            manifest = IndexManifest(formatVersion: current.formatVersion == 4 ? 4 : existing.count >= 32 ? 3 : 2, token: token, root: replacement.root,
+                changeCount: encoded.operations, entryCount: replacement.entries.count, journal: journaled ? true : nil)
+            var references = existing + [reference]
+            var writtenBytes = journaled ? 0 : bytes.count
+            var packed = false
+            if CompactionPolicy.packsDeltas(current) {
+                while let range = DeltaPack.mergeRange(references, preserving: deltaPackBoundary) {
+                    let (data, pack) = try DeltaPack.encode(references[range], directory: canonical) { item in
+                        if item.file == name && journaled { return ImmutableColumn(Array(bytes)) }
+                        if item.isJournaled { return try self.database.delta(item) }
+                        return try ReadOnlyMapping(url: self.canonical.appendingPathComponent(item.file), expectedBytes: item.bytes).bytes
+                    }
+                    try publishFile(data, name: pack.file)
+                    writtenBytes += data.count
+                    references.replaceSubrange(range, with: [pack]); packed = true
+                }
+            }
+            let journalDelta = journaled && references.contains(where: { $0.file == name }) ? (bytes, reference) : nil
+            if journalDelta != nil { writtenBytes += bytes.count }
+            manifest = IndexManifest(formatVersion: current.usesMappedBase ?
+                (references.contains(where: \.isJournaled) ? 6 : references.contains { $0.transactions != nil } ? 5 : 4) :
+                existing.count >= 32 ? 3 : 2, token: token, root: replacement.root,
                 startedAt: startedAt, completedAt: Date(), entryCount: replacement.entries.count,
                 coverage: replacement.coverage, segment: current.segment, segmentBytes: current.segmentBytes,
                 normalization: current.normalization,
-                base: current.base ?? BaseSegmentReference(token: current.token, entryCount: current.entryCount), deltas: existing + [reference])
-            try publishManifest(manifest, mode: "delta", writtenBytes: bytes.count, changedEntries: changes.count, recovery: recovery, checkpoint: checkpoint)
+                base: current.base ?? BaseSegmentReference(token: current.token, entryCount: current.entryCount), deltas: references)
+            try publishManifest(manifest, mode: packed ? "deltaPack" : "delta", writtenBytes: writtenBytes,
+                changedEntries: changes.count, recovery: recovery, journalDelta: journalDelta, checkpoint: checkpoint)
             lastWrite?.encodedOperations = encoded.operations; lastWrite?.subtreeMoves = encoded.moves
+            lastWrite?.journalBytes = journalDelta?.0.count
         }
         return PagedFileIndexSnapshot(manifest: manifest, pages: candidate.pages, memoryUpdate: candidate.report, identities: identities)
     }
@@ -590,8 +735,10 @@ final class IndexWriter {
               deltas[index].entryCount == prepared.count else { return nil }
         let tail = Array(deltas.dropFirst(index + 1))
         let name = prepared.token.identity.uuidString + ".emseg"
-        guard (current.formatVersion == 4) == (prepared.mapped != nil) else { return nil }
-        let manifest = IndexManifest(formatVersion: current.formatVersion == 4 ? 4 : tail.isEmpty ? 1 : tail.count > 32 ? 3 : 2, token: current.token, root: current.root,
+        guard current.usesMappedBase == (prepared.mapped != nil) else { return nil }
+        let manifest = IndexManifest(formatVersion: current.usesMappedBase ?
+            (tail.contains(where: \.isJournaled) ? 6 : tail.contains { $0.transactions != nil } ? 5 : 4) :
+            tail.isEmpty ? 1 : tail.count > 32 ? 3 : 2, token: current.token, root: current.root,
             startedAt: current.startedAt, completedAt: current.completedAt, entryCount: current.entryCount,
             coverage: current.coverage, segment: name, segmentBytes: prepared.file.byteCount,
             normalization: current.normalization,
@@ -613,6 +760,28 @@ final class IndexWriter {
         return CompactionInstallation(manifest: manifest, restored: restored)
     }
 
+    /// Install only if the original base inode is still current. Newly committed
+    /// tails are replayed before swapping storage; token, history and IDs stay
+    /// unchanged. Existing mappings continue to own the original immutable inode.
+    func installStorageCompression(_ prepared: PreparedStorageCompression) throws -> CompactionInstallation? {
+        guard let current = try database.current(), current.usesMappedBase,
+              current.segment == prepared.sourceName, current.segmentBytes == prepared.file.byteCount else { return nil }
+        var original = stat()
+        guard lstat(canonical.appendingPathComponent(current.segment).path, &original) == 0,
+              original.st_dev == prepared.sourceDevice, original.st_ino == prepared.sourceInode else { return nil }
+        let restored = try PersistentIndexStore(directory: canonical).restoreMapped(manifest: current, base: prepared.mapped)
+        if let state = try database.recoveryHeader() {
+            guard state.token == current.token, let identities = restored.mappedSnapshot?.identities,
+                  state.session == identities.session, state.nextID == identities.nextID else {
+                throw invalidIndex("compressed storage checkpoint mismatch")
+            }
+        }
+        try publishFile(prepared.file, name: current.segment)
+        lastWrite = StorageWriteReport(mode: "filesystemCompression", writtenBytes: prepared.file.byteCount,
+            changedEntries: 0, activeFiles: current.storageFiles.count)
+        return CompactionInstallation(manifest: current, restored: restored)
+    }
+
     /// Used by initial publication, legacy migration and hard compaction. The
     /// staged base is fully decoded before the atomic manifest/header switch.
     func commitMapped(pages: [FilePage], identities: EntryIdentities, root: String, coverage: ScanCoverage,
@@ -624,7 +793,7 @@ final class IndexWriter {
     }
     /// Both initial scan columns and existing publications use the same staging,
     /// full decode and atomic manifest/recovery transaction.
-    func commitMapped<S: MappedBaseSource>(source: S, root: String, coverage: ScanCoverage,
+    func commitMapped<S: StreamedMappedBaseSource>(source: S, root: String, coverage: ScanCoverage,
                       startedAt: Date, recovery: RecoveryState?, mode: String = "mappedBase",
                       checkpoint: (CommitPoint) throws -> Void = { _ in }) throws -> RestoredIndex {
         let token = source.token
@@ -650,7 +819,7 @@ final class IndexWriter {
     /// Removing rows alone leaves SQLite's allocated pages behind. Run only
     /// after a mapped publication is durable, with no writer transaction active.
     func reclaimMappedDatabase() throws {
-        guard try database.current()?.formatVersion == 4 else { return }
+        guard try database.current()?.usesMappedBase == true else { return }
         let free = try database.scalarInt("PRAGMA freelist_count"), pageSize = try database.scalarInt("PRAGMA page_size")
         guard free > 0, pageSize > 0, free >= 4 * 1024 * 1024 / pageSize else { return }
         try database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -693,15 +862,17 @@ final class IndexWriter {
     private func publish(_ manifest: IndexManifest, scanned: ScannedIndex, mode: String, writtenBytes: Int,
                          changedEntries: Int, recovery: RecoveryUpdate? = nil, checkpoint: (CommitPoint) throws -> Void) throws -> FileIndexSnapshot {
         try publishManifest(manifest, mode: mode, writtenBytes: writtenBytes, changedEntries: changedEntries, recovery: recovery, checkpoint: checkpoint)
-        return FileIndexSnapshot(manifest: manifest, search: scanned.search, parents: scanned.parents, metadata: scanned.metadata)
+        return FileIndexSnapshot(manifest: manifest, search: scanned.search, parents: scanned.parents, metadata: scanned.metadata.materialized)
     }
     private func publishManifest(_ manifest: IndexManifest, mode: String, writtenBytes: Int,
                                  changedEntries: Int, recovery: RecoveryUpdate? = nil, preserveRecovery: Bool = false,
+                                 journalDelta: (Data, DeltaReference)? = nil,
                                  checkpoint: (CommitPoint) throws -> Void) throws {
         try checkpoint(.segmentDurable)
         try database.execute("BEGIN IMMEDIATE")
         do {
-            if !preserveRecovery { try database.replaceRecovery(recovery, storeIdentities: manifest.formatVersion != 4) }
+            if let (bytes, reference) = journalDelta { try database.insertDelta(bytes, reference: reference) }
+            if !preserveRecovery { try database.replaceRecovery(recovery, storeIdentities: !manifest.usesMappedBase) }
             try database.replace(manifest)
             try checkpoint(.beforeCommit)
             try database.execute("COMMIT")
@@ -728,7 +899,8 @@ final class IndexWriter {
                 report.deferred = true; return report
             }
             try withExtendedLifetime(lease) {
-                let active = Set(try database.current()?.storageFiles ?? [])
+                let manifest = try database.current()
+                let active = Set(manifest?.storageFiles ?? [])
                 for name in try FileManager.default.contentsOfDirectory(atPath: storage) {
                     guard !active.contains(name), Self.ownedSegmentName(name) else { continue }
                     let path = canonical.appendingPathComponent(name).path
@@ -737,7 +909,9 @@ final class IndexWriter {
                     var stagingFD: Int32 = -1
                     defer { if stagingFD >= 0 { close(stagingFD) } }
                     if name.hasSuffix(".emstage") {
-                        stagingFD = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+                        // O_RDWR expands UF_COMPRESSED before flock can reject
+                        // this active stage, including its published hard link.
+                        stagingFD = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
                         guard stagingFD >= 0 else { continue }
                         // A stopped service's worker can outlive the writer lease.
                         // Active preparation keeps this per-inode lock until release.
@@ -750,6 +924,11 @@ final class IndexWriter {
                     report.removedFiles += 1; report.removedBytes += info.st_size
                 }
                 if report.removedFiles > 0 { try syncDirectory() }
+                let reclaimed = try database.pruneJournal(keeping: Set((manifest?.deltas ?? []).filter(\.isJournaled).map(\.file)))
+                if reclaimed.rows > 0 {
+                    report.removedJournalRows = reclaimed.rows
+                    report.removedJournalBytes = reclaimed.bytes
+                }
             }
         } catch { report.error = String(describing: error) }
         return report
@@ -758,7 +937,8 @@ final class IndexWriter {
         let pieces = name.split(separator: ".")
         guard pieces.count == 2 || (pieces.count == 3 && pieces[2] == "partial"),
               let uuid = UUID(uuidString: String(pieces[0])), uuid.uuidString == pieces[0] else { return false }
-        return pieces[1] == "emseg" || pieces[1] == "emdelta" || (pieces.count == 2 && pieces[1] == "emstage")
+        return pieces[1] == "emseg" || pieces[1] == "emdelta" || pieces[1] == "empack" ||
+            (pieces.count == 2 && pieces[1] == "emstage")
     }
 }
 

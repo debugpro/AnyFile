@@ -1,6 +1,5 @@
 import Foundation
-import FileIndex
-import SearchCore
+import AnyFileProtocol
 
 /// Main-thread table model with one displayed result and one pending replacement.
 /// Independent client leases keep the old result pageable during the new sort.

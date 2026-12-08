@@ -75,6 +75,15 @@ with tempfile.TemporaryDirectory(prefix='em-app-', dir='/private/tmp') as tempor
             process = subprocess.Popen(command, stdout=log, stderr=log)
             response = wait_for(lambda: call(db), 'service ready')
             assert process.poll() is None
+            expected = os.environ.get('EXPECTED_SERVICE_EXECUTABLE')
+            if expected:
+                # The host entrypoint must exec the indexer, preserving the PID
+                # tracked by parent ownership and shutdown. No second child.
+                image = subprocess.check_output(['ps', '-p', str(process.pid), '-o', 'command='], text=True).strip()
+                assert image.startswith(str(Path(expected).resolve()) + ' --index-service '), image
+                log.flush()
+                ready_pids = re.findall(r'Resident ready: pid=(\d+)', Path(log.name).read_text())
+                assert ready_pids and int(ready_pids[-1]) == process.pid, ready_pids
             return response
 
         def stop():

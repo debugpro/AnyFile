@@ -21,10 +21,26 @@ final class DeviceBoundaryRetryTests: XCTestCase {
         // A real conservative cursor predating this scan, with the first two API
         // results suppressed. The third call happens after enumeration, so this
         // write must be covered by history rather than by the scanned snapshot.
-        let binding = try RootBinding.capture(root.path), cursor = binding.boundary()
-        XCTAssertGreaterThan(cursor, 0)
+        let binding = try RootBinding.capture(root.path)
+        // The native lookup may transiently return zero even on a journaled
+        // volume. Obtain the real seed before suppressing the first two calls.
+        // Keep one cutoff so retries never exclude a change made by this test.
+        let seedCutoff = Date().timeIntervalSince1970, seedDeadline = Date().addingTimeInterval(5)
+        var cursor = binding.boundary(before: seedCutoff)
+        while cursor == 0 && Date() < seedDeadline {
+            Thread.sleep(forTimeInterval: 0.03)
+            cursor = binding.boundary(before: seedCutoff)
+        }
+        if cursor == 0 {
+            try FileManager.default.createDirectory(at: store.directory, withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700])
+            cursor = JournalBoundarySeed.capture(binding: binding, storage: store.directory.path)
+        }
+        XCTAssertGreaterThan(cursor, 0, "A real history cursor is required before testing injected retries")
+        guard cursor > 0 else { return }
         var times: [TimeInterval] = [], devices: [Int32] = []
         var hooks = ResidentTestHooks()
+        hooks.journalBoundarySeed = { _, _ in 0 }
         hooks.suppressNativeEvents = true
         hooks.deviceHistoryBoundary = { device, time in
             devices.append(device); times.append(time)
@@ -54,6 +70,7 @@ final class DeviceBoundaryRetryTests: XCTestCase {
     func testPersistentZeroStaysNonResumableAndKeepsSearchableSnapshot() throws {
         var times: [TimeInterval] = []
         var hooks = ResidentTestHooks(); hooks.suppressNativeEvents = true
+        hooks.journalBoundarySeed = { _, _ in 0 }
         hooks.deviceHistoryBoundary = { _, time in times.append(time); return 0 }
         let first = try start(hooks)
         XCTAssertEqual(times.count, 3); XCTAssertEqual(Set(times).count, 1)

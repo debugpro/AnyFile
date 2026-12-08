@@ -47,14 +47,19 @@ struct IncrementalTree {
     var coverage: ScanCoverage
     private var unreadablePaths: Set<String>
     private var untrackedErrors: Int
-    private(set) var changedPaths = Set<String>()
+    private var pathChanges = ChangePathCapture()
+    var changedPaths: Set<String> { pathChanges.paths }
+    var requiresCoordinateChanges: Bool { pathChanges.requiresComparison }
+    var capturedChangePathBytes: Int { pathChanges.utf8Bytes }
     private(set) var relocatedSubtrees = 0
+    private(set) var recordReconciliationHint: RecordReconciliationHint?
 
     /// The durable transaction has consumed this batch. Drop its full paths and
     /// hash capacity instead of retaining them until another refresh. Keep the
     /// relocation diagnostic; the next refresh resets it independently.
     mutating func discardCommittedChanges() {
-        changedPaths = []
+        pathChanges = ChangePathCapture()
+        recordReconciliationHint = nil
     }
 
     /// A freshly mapped initial publication must retain every transient denied
@@ -104,18 +109,27 @@ struct IncrementalTree {
         try self.init(reconciling: .full(scanned), previous: previous)
     }
 
-    init(reconciling scan: DirectoryScan, previous: IncrementalTree) throws {
+    init(reconciling scan: DirectoryScan, previous: IncrementalTree, captureChangedPaths: Bool = true,
+         changeBudget: ChangePathBudget? = nil) throws {
         let scanned = scan.summary
         guard recoveryPathEqual(scanned.root, previous.root) else {
             throw invalidIndex("reconciliation scan root mismatch")
         }
         self = previous
+        recordReconciliationHint = nil
         coverage = scanned.coverage
         unreadablePaths = Set(scanned.unreadablePaths ?? scanned.coverage.samples.map(\.path))
         untrackedErrors = max(0, coverage.errors - unreadablePaths.count)
-        changedPaths = []; relocatedSubtrees = 0
+        pathChanges = ChangePathCapture(budget: changeBudget); relocatedSubtrees = 0
         var rows: [UInt32] = []; rows.reserveCapacity(scanned.count)
         var seen = [UInt64](repeating: 0, count: (entries.coordinateLimit + 63) / 64)
+        // A bounded selector is useful only when the existing coordinate graph
+        // survives unchanged. Allocation waits for the first changed record.
+        let selectorWords = (previous.entries.coordinateLimit + 63) / 64
+        var recordOnly = (!captureChangedPaths || changeBudget != nil) &&
+            scanned.count == previous.entries.count && selectorWords <= 1_048_576
+        var dirtyWords: [UInt64]?
+        var dirtyCount = 0
         try scan.forEachRow { name, parentRow, entry in
             let row = rows.count
             guard parentRow == UInt32.max || Int(parentRow) < row else {
@@ -131,14 +145,30 @@ struct IncrementalTree {
             if word >= seen.count { seen.append(contentsOf: repeatElement(0, count: word + 1 - seen.count)) }
             guard seen[word] & bit == 0 else { throw invalidIndex("duplicate reconciliation edge") }
             seen[word] |= bit; rows.append(update.id)
-            if update.changed { changedPaths.insert(entries.path(atNode: UInt64(update.id))!) }
+            if captureChangedPaths && update.changed && !pathChanges.requiresComparison {
+                pathChanges.insert(entries.path(atNode: UInt64(update.id))!)
+            }
+            if recordOnly && update.changed {
+                if let old = previous.entries.entry(atNode: UInt64(update.id)),
+                   old.metadata.isDirectory == entry.metadata.isDirectory, word < selectorWords {
+                    if dirtyWords == nil { dirtyWords = [UInt64](repeating: 0, count: selectorWords) }
+                    if dirtyWords![word] & bit == 0 { dirtyWords![word] |= bit; dirtyCount += 1 }
+                } else { recordOnly = false; dirtyWords = nil }
+            }
         }
         // Defer removals until all scan coordinates are bound. Deleted slots cannot
         // be recycled into the seen set during the scan; the old view stays intact.
         previous.entries.forEachPresentNode { id in
             guard seen[Int(id >> 6)] & (UInt64(1) << (id & 63)) == 0 else { return }
-            changedPaths.insert(previous.entries.path(atNode: UInt64(id))!)
+            recordOnly = false; dirtyWords = nil
+            if captureChangedPaths && !pathChanges.requiresComparison {
+                pathChanges.insert(previous.entries.path(atNode: UInt64(id))!)
+            }
             entries.remove(atNode: id)
+        }
+        if recordOnly {
+            recordReconciliationHint = RecordReconciliationHint(before: previous.entries, after: entries,
+                words: dirtyWords ?? [], changedCount: dirtyCount)
         }
     }
 
@@ -155,9 +185,14 @@ struct IncrementalTree {
     /// Reconcile paths, including whole subtrees on directory events/renames. No symlink traversal.
     /// On any failure the caller discards this copy and keeps the published snapshot.
     mutating func refresh(paths: Set<String>, limit: Int, bestEffort: Bool = false,
-                          shallowDirectories: Set<String> = [], relocatingStorageFrom previousStorage: String? = nil) throws -> Int {
+                          shallowDirectories: Set<String> = [], relocatingStorageFrom previousStorage: String? = nil,
+                          changeBudget: ChangePathBudget? = nil) throws -> Int {
+        // A refresh can change paths or recycle slots. Drop the captured after
+        // view before mutation and let the complete reconciliation route compare
+        // the final generation, including every late event.
+        recordReconciliationHint = nil
         let before = entries
-        changedPaths.removeAll(keepingCapacity: true)
+        pathChanges = ChangePathCapture(budget: changeBudget)
         relocatedSubtrees = 0
         var paths = paths, directoryMetadata = Set<String>()
         if let previousStorage {
@@ -169,7 +204,7 @@ struct IncrementalTree {
             coverage.excludedPaths.removeAll { recoveryPathEqual($0, previousStorage) }
             if inside(storage, root), !coverage.excludedPaths.contains(storage) { coverage.excludedPaths.append(storage) }
             coverage.excludedPaths.sort()
-            for path in entries.subtree(at: storage) { set(path, nil) }
+            removeSubtreeEntries(at: storage)
             mergeIssues(scope: storage, paths: [], samples: [])
             // The source is no longer excluded. It may be absent, reused by the
             // user, or retained as a cross-volume backup; inspect that scope only.
@@ -230,11 +265,24 @@ struct IncrementalTree {
         }
         for (object, sources) in missing {
             guard sources.count == 1, let destinations = added[object], destinations.count == 1 else { continue }
-            let source = sources[0], destination = destinations[0], oldPaths = entries.subtree(at: source)
+            let source = sources[0], destination = destinations[0]
+            let oldPaths = pathChanges.budget == nil ? entries.subtree(at: source) : []
+            let oldEntries = entries
             do {
                 try entries.moveSubtree(from: source, to: destination)
-                changedPaths.formUnion(oldPaths)
-                changedPaths.formUnion(oldPaths.map { destination + $0.dropFirst(source.count) })
+                if pathChanges.budget == nil {
+                    pathChanges.formUnion(oldPaths)
+                    pathChanges.formUnion(oldPaths.map { destination + $0.dropFirst(source.count) })
+                } else if !pathChanges.requiresComparison {
+                    let complete = oldEntries.visitSubtreePaths(at: source) { path in
+                        pathChanges.insert(path)
+                        if !pathChanges.requiresComparison {
+                            pathChanges.insert(destination + path.dropFirst(source.count))
+                        }
+                        return !pathChanges.requiresComparison
+                    }
+                    if !complete && !pathChanges.requiresComparison { pathChanges.spill() }
+                }
                 relocatedSubtrees += 1
             } catch { /* Normal subtree reconciliation remains the conservative fallback. */ }
         }
@@ -244,7 +292,7 @@ struct IncrementalTree {
             var info = stat()
             if lstat(path, &info) != 0 {
                 if errno == ENOENT || errno == ENOTDIR {
-                    for key in entries.subtree(at: path) { set(key, nil) }
+                    removeSubtreeEntries(at: path)
                     if bestEffort { mergeIssues(scope: path, paths: [], samples: []) }
                     continue
                 }
@@ -258,9 +306,10 @@ struct IncrementalTree {
             if info.st_mode & S_IFMT == S_IFDIR {
                 inspected += try refreshDirectory(path, info: info, limit: limit, bestEffort: bestEffort)
             } else {
-                let oldPaths = entries.subtree(at: path)
-                if bestEffort && oldPaths.isEmpty && entries.count >= limit { coverage.reachedLimit = true; continue }
-                for key in oldPaths where key != path { set(key, nil) }
+                if bestEffort && entries.count >= limit && entries.subtreeNodes(at: path).isEmpty {
+                    coverage.reachedLimit = true; continue
+                }
+                removeSubtreeEntries(at: path, keepingRoot: true)
                 set(path, Self.entry(path, info))
                 if bestEffort { mergeIssues(scope: path, paths: [], samples: []) }
                 guard entries.count <= limit else { throw invalidIndex("incremental update exceeds --limit") }
@@ -290,8 +339,33 @@ struct IncrementalTree {
             guard info.st_mode & S_IFMT == S_IFDIR else { throw invalidIndex("parent changed during reconciliation") }
             set(parent, Self.entry(parent, info)); inspected += 1
         }
-        changedPaths = Set(changedPaths.filter { !observedEqual(before[$0], entries[$0]) })
+        let after = entries
+        pathChanges.retain { !observedEqual(before[$0], after[$0]) }
         return inspected
+    }
+
+    /// Preserve the original path semantics for unbounded callers. Bounded
+    /// refreshes retain only temporary UInt32 coordinates for deletion, and
+    /// stop expanding paths as soon as the complete-comparison route is needed.
+    private mutating func removeSubtreeEntries(at path: String, keepingRoot: Bool = false) {
+        if pathChanges.budget == nil {
+            for key in entries.subtree(at: path) where !keepingRoot || key != path { set(key, nil) }
+            return
+        }
+        let captured = entries
+        let ids = captured.subtreeNodes(at: path)
+        guard !ids.isEmpty else { return }
+        let root = captured.localNode(at: path).map(UInt32.init)
+        if root == nil { pathChanges.spill() }
+        else if let actual = captured.pathUTF8(atNode: UInt64(root!)), !recoveryPathEqual(actual, path) {
+            pathChanges.spill()
+        }
+        for id in ids where !keepingRoot || id != root {
+            if !pathChanges.requiresComparison, let oldPath = captured.pathUTF8(atNode: UInt64(id)) {
+                pathChanges.insert(oldPath)
+            }
+            entries.remove(atNode: id)
+        }
     }
 
     /// Directory-level history can retain a parent change after a short-lived
@@ -394,7 +468,9 @@ struct IncrementalTree {
         let preserveAll = bestEffort && (scan.summary.coverage.reachedLimit || uncertain.contains(path))
         // Build on shared coordinates. Unchanged names and records remain mapped;
         // only changed paths are expanded for the existing atomic commit interface.
-        var candidate = entries, changes = Set<String>()
+        var candidate = entries
+        var changes = ChangePathCapture(budget: pathChanges.budget)
+        if pathChanges.requiresComparison { changes.spill() }
         let rootEntry = Self.entry(path, info)
         if !observedEqual(candidate[path], rootEntry) { candidate[path] = rootEntry; changes.insert(path) }
         guard let rootNode = candidate.localNode(at: path).map(UInt32.init) else { throw invalidIndex("missing subtree root") }
@@ -417,7 +493,7 @@ struct IncrementalTree {
             }
             let update = candidate.reconcile(name: name, entry: entry, parent: parent)
             try mark(update.id); rows.append(update.id)
-            if update.changed { changes.insert(candidate.path(atNode: UInt64(update.id))!) }
+            if update.changed && !changes.requiresComparison { changes.insert(candidate.path(atNode: UInt64(update.id))!) }
         }
         var removed: [UInt32] = []
         if !preserveAll {
@@ -435,10 +511,10 @@ struct IncrementalTree {
         }
         // Do not recycle removed coordinates until all scanned rows have been bound.
         for id in removed {
-            changes.insert(entries.path(atNode: UInt64(id))!)
+            if !changes.requiresComparison { changes.insert(entries.path(atNode: UInt64(id))!) }
             candidate.remove(atNode: id)
         }
-        entries = candidate; changedPaths.formUnion(changes)
+        entries = candidate; pathChanges.merge(changes)
         if bestEffort {
             if scan.summary.coverage.reachedLimit { coverage.reachedLimit = true }
             else { mergeIssues(scope: path, paths: uncertain, samples: scan.summary.coverage.samples) }
@@ -457,7 +533,7 @@ struct IncrementalTree {
     }
 
     private mutating func set(_ path: String, _ entry: TreeEntry?) {
-        if !observedEqual(entries[path], entry) { entries[path] = entry; changedPaths.insert(path) }
+        if !observedEqual(entries[path], entry) { entries[path] = entry; pathChanges.insert(path) }
     }
 
     private static func entry(_ path: String, _ info: stat) -> TreeEntry {
@@ -487,6 +563,25 @@ struct IncrementalTree {
 
 func observedEqual(_ a: TreeEntry?, _ b: TreeEntry?) -> Bool {
     a == b && a?.observation == b?.observation
+}
+
+/// Only the reconciliation producer in this file can issue a selector. Strong
+/// before/after views invalidate it after any later semantic table mutation.
+final class RecordReconciliationHint {
+    private let before: EntryTable
+    private let after: EntryTable
+    private let words: [UInt64]
+    let changedCount: Int
+    fileprivate init(before: EntryTable, after: EntryTable, words: [UInt64], changedCount: Int) {
+        self.before = before; self.after = after; self.words = words; self.changedCount = changedCount
+    }
+    func matches(before old: EntryTable, after new: EntryTable) -> Bool {
+        before.sameStorageView(as: old) && after.sameStorageView(as: new)
+    }
+    func contains(_ local: UInt32) -> Bool {
+        let word = Int(local >> 6)
+        return word < words.count && words[word] & (UInt64(1) << (local & 63)) != 0
+    }
 }
 
 func inside(_ path: String, _ directory: String) -> Bool {

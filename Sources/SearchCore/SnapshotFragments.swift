@@ -1,4 +1,5 @@
 import Foundation
+import AnyFileProtocol
 import CSearchKernels
 
 /// Bounded row indirection for one query page. Sources are flat immutable

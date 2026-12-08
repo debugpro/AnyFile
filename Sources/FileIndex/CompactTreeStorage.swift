@@ -6,6 +6,15 @@ import Darwin
 /// edits copy touched pages, not a complete hierarchy or per-file String objects.
 /// Local coordinates are UInt32 (0 = root, max = reserved), never durable IDs.
 struct CompactTreeStorage {
+    // A witness retains its source table, hence retains this marker. Any later
+    // mutation detaches the marker before touching shared semantic storage.
+    private final class ViewIdentity {}
+    private var viewIdentity = ViewIdentity()
+    private mutating func prepareMutation() {
+        if !isKnownUniquelyReferenced(&viewIdentity) { viewIdentity = ViewIdentity() }
+    }
+    func sameStorageView(as other: CompactTreeStorage) -> Bool { viewIdentity === other.viewIdentity }
+
     struct Node {
         var parent: UInt32 = 0
         var firstChild: UInt32 = 0
@@ -18,11 +27,114 @@ struct CompactTreeStorage {
         var present = false
         var indexed = false
     }
+    /// Existing mapped pages usually change only a parent or adjacent sibling.
+    /// Keep their overrides in rank order behind a 256-bit presence bitmap.
+    /// New pages and pages with more than 64 overrides use direct dense slots.
+    /// Both representations use Array COW, so retained tree views stay immutable.
+    private struct NodePage {
+        private let base: MappedTreeBase?
+        private let number: UInt32
+        private var dense: Bool
+        private var values: [Node]
+        private var masks: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
+        init(number: UInt32, base: MappedTreeBase?) {
+            self.number = number
+            if let base, Int(number << 8) <= base.count {
+                self.base = base; dense = false; values = []
+            } else {
+                self.base = nil; dense = true; values = [Node](repeating: Node(), count: 256)
+            }
+        }
+        var indices: Range<Int> { 0..<256 }
+        var storageBytes: Int { values.count * MemoryLayout<Node>.stride + (dense ? 0 : 32) }
+        private func word(_ index: Int) -> UInt64 {
+            switch index { case 0: return masks.0; case 1: return masks.1; case 2: return masks.2; default: return masks.3 }
+        }
+        private func position(_ row: Int, inserting: Bool = false) -> (offset: Int, present: Bool) {
+            let group = row >> 6, bit = UInt64(1) << (row & 63)
+            let mask = word(group), present = mask & bit != 0
+            // Unchanged mapped rows need no rank calculation at all.
+            guard present || inserting else { return (0, false) }
+            var offset = (mask & (bit - 1)).nonzeroBitCount
+            if group > 0 { offset += masks.0.nonzeroBitCount }
+            if group > 1 { offset += masks.1.nonzeroBitCount }
+            if group > 2 { offset += masks.2.nonzeroBitCount }
+            return (offset, present)
+        }
+        private mutating func mark(_ row: Int) {
+            let bit = UInt64(1) << (row & 63)
+            switch row >> 6 { case 0: masks.0 |= bit; case 1: masks.1 |= bit; case 2: masks.2 |= bit; default: masks.3 |= bit }
+        }
+        private func hasBaseNode(_ row: Int) -> Bool {
+            let id = number << 8 | UInt32(row)
+            guard id != 0, let base else { return false }
+            return Int(id) <= base.count
+        }
+        /// Reading one field must not reconstruct all mapped adjacency columns.
+        /// In particular, filename comparisons need no parent/child links.
+        func isPresent(_ row: Int) -> Bool {
+            if dense { return values[row].present }
+            let position = position(row)
+            return position.present ? values[position.offset].present : hasBaseNode(row)
+        }
+        func borrowsPresentName(_ row: Int) -> Bool {
+            let node: Node
+            if dense { node = values[row] }
+            else {
+                let position = position(row)
+                guard position.present else { return hasBaseNode(row) }
+                node = values[position.offset]
+            }
+            return node.present && node.nameOffset == .max
+        }
+        func ownedName(_ row: Int) -> (offset: Int, length: Int)? {
+            let node: Node
+            if dense { node = values[row] }
+            else {
+                let position = position(row)
+                guard position.present else { return nil }
+                node = values[position.offset]
+            }
+            guard node.nameOffset != .max else { return nil }
+            return (Int(node.nameOffset), Int(node.nameLength))
+        }
+        subscript(row: Int) -> Node {
+            get {
+                precondition((0..<256).contains(row))
+                if dense { return values[row] }
+                let position = position(row)
+                if position.present { return values[position.offset] }
+                guard var node = base?.node(number << 8 | UInt32(row)) else { return Node() }
+                node.nameOffset = .max
+                return node
+            }
+            set {
+                precondition((0..<256).contains(row))
+                if dense { values[row] = newValue; return }
+                let position = position(row, inserting: true)
+                if position.present { values[position.offset] = newValue; return }
+                if values.count == 64 {
+                    var expanded = indices.map { self[$0] }
+                    expanded[row] = newValue
+                    values = expanded; dense = true; masks = (0, 0, 0, 0)
+                } else {
+                    values.insert(newValue, at: position.offset); mark(row)
+                }
+            }
+        }
+    }
     private struct Page {
-        var nodes = [Node](repeating: Node(), count: 256)
-        var names: [UInt8] = []
+        var nodes: NodePage
+        var names = HierarchyNameArena()
         var used = 0
         var liveBytes = 0
+        init(number: UInt32, base: MappedTreeBase?) {
+            nodes = NodePage(number: number, base: base)
+            if let base {
+                let first = max(1, Int(number << 8)), last = min(base.count + 1, Int(number << 8) + 256)
+                used = max(0, last - first)
+            }
+        }
         mutating func setName(_ name: String, row: Int) {
             if nodes[row].nameOffset != .max { liveBytes -= Int(nodes[row].nameLength) }
             precondition(!name.isEmpty && name.utf8.count < Int(UInt32.max))
@@ -37,7 +149,7 @@ struct CompactTreeStorage {
             // Renames/deletions cannot grow a page's arena indefinitely. Old
             // snapshots keep their original arena until the last reader exits.
             guard names.count > max(4096, liveBytes * 2) else { return }
-            var compact: [UInt8] = []; compact.reserveCapacity(liveBytes)
+            var compact = HierarchyNameArena(); compact.reserveCapacity(liveBytes)
             for row in nodes.indices where nodes[row].nameLength != 0 && nodes[row].nameOffset != .max {
                 let offset = Int(nodes[row].nameOffset), length = Int(nodes[row].nameLength)
                 nodes[row].nameOffset = UInt32(compact.count)
@@ -76,20 +188,10 @@ struct CompactTreeStorage {
         guard pages.isEmpty, records.storageBytes == 0 else { return nil }
         return baseIdentities
     }
-    /// Materialize one edge page, sharing every untouched page with the mapping.
+    /// Register an edge page without eagerly copying all its mapped nodes.
     private mutating func editPage(_ number: UInt32) {
         guard pages[number] == nil else { return }
-        var page = Page()
-        if let base {
-            for row in 0..<256 {
-                let id = number << 8 | UInt32(row)
-                guard let node = base.node(id) else { continue }
-                page.nodes[row] = node
-                page.nodes[row].nameOffset = .max
-                page.used += 1
-            }
-        }
-        pages[number] = page
+        pages[number] = Page(number: number, base: base)
     }
     var allocatedPages: Int { pages.count }
     var coordinateLimit: Int { Int(nextID) }
@@ -99,7 +201,7 @@ struct CompactTreeStorage {
             for id in UInt32(1)...UInt32(base.count) where pages[id >> 8] == nil { try body(id) }
         }
         for (number, page) in pages {
-            for row in page.nodes.indices where page.nodes[row].present {
+            for row in page.nodes.indices where page.nodes.isPresent(row) {
                 try body((number << 8) | UInt32(row))
             }
         }
@@ -107,12 +209,15 @@ struct CompactTreeStorage {
     /// Logical backing bytes, excluding allocator capacity and dictionary headers.
     var storageBytes: Int {
         pages.values.reduce(records.storageBytes + index.allocatedBytes + freeIDs.count * 4 + (base?.storageBytes ?? 0)) {
-            $0 + $1.nodes.count * MemoryLayout<Node>.stride + $1.names.count
+            $0 + $1.nodes.storageBytes + $1.names.count
         }
     }
+    var ownedNodeBytes: Int { pages.values.reduce(0) { $0 + $1.nodes.storageBytes } }
     var nameBytes: Int { pages.values.reduce(0) { $0 + $1.names.count } }
+    // Observation clone only: reserved element bytes, not physical footprint.
+    var nameCapacityBytes: Int { pages.values.reduce(0) { $0 + $1.names.capacity } }
     var mappedRecordRows: Int { records.mappedRowCount }
-    mutating func remapDevices(_ devices: DeviceNumberTranslation) { records.remapDevices(devices) }
+    mutating func remapDevices(_ devices: DeviceNumberTranslation) { prepareMutation(); records.remapDevices(devices) }
     subscript(_ id: UInt32) -> Node? {
         guard id != 0 else { return nil }
         guard let page = pages[id >> 8] else { return base?.node(id) }
@@ -120,21 +225,44 @@ struct CompactTreeStorage {
         guard node.nameLength != 0 else { return nil }
         return node
     }
-    func entry(at id: UInt32) -> TreeEntry? { self[id]?.present == true ? records.entry(id) : nil }
+    func entry(at id: UInt32) -> TreeEntry? {
+        guard id != 0 else { return nil }
+        if let page = pages[id >> 8] {
+            return page.nodes.isPresent(Int(id & 255)) ? records.entry(id) : nil
+        }
+        guard let base, Int(id) <= base.count else { return nil }
+        return records.entry(id)
+    }
     func recordPage(_ number: UInt32) -> EntryRecordPage? { records.page(number) }
     func name(_ id: UInt32) -> String {
         guard let page = pages[id >> 8] else { return base!.name(id) }
-        let node = page.nodes[Int(id & 255)]
-        if node.nameOffset == .max { return base!.name(id) }
-        let offset = Int(node.nameOffset), length = Int(node.nameLength)
-        return String(decoding: page.names[offset..<offset + length], as: UTF8.self)
+        guard let name = page.nodes.ownedName(Int(id & 255)) else { return base!.name(id) }
+        return page.names.withUnsafeBufferPointer {
+            String(decoding: UnsafeBufferPointer(rebasing: $0[name.offset..<name.offset + name.length]), as: UTF8.self)
+        }
+    }
+    /// Unchanged base names retain their original normalized key bytes too.
+    /// Reused or renamed slots have owned names and must be normalized anew.
+    func borrowedNameSource(_ id: UInt32) -> (base: MappedTreeBase, row: Int)? {
+        guard id > 0, let base, Int(id) <= base.count else { return nil }
+        if let page = pages[id >> 8], !page.nodes.borrowsPresentName(Int(id & 255)) { return nil }
+        return (base, Int(id) - 1)
+    }
+    func nameBytesEqual(_ name: String, at id: UInt32) -> Bool {
+        guard id != 0, self[id] != nil else { return false }
+        var name = name
+        return name.withUTF8 { bytes in withNameBytes(id) { $0.elementsEqual(bytes) } }
+    }
+    // Borrow only during the callback; callers first validate the node ID.
+    func withNameUTF8<R>(_ id: UInt32, _ body: (UnsafeBufferPointer<UInt8>) -> R) -> R {
+        withNameBytes(id, body)
     }
     private func withNameBytes<R>(_ id: UInt32, _ body: (UnsafeBufferPointer<UInt8>) -> R) -> R {
         guard let page = pages[id >> 8] else { return base!.search.withOriginalNameBytes(at: Int(id) - 1, body) }
-        let node = page.nodes[Int(id & 255)]
-        if node.nameOffset == .max { return base!.search.withOriginalNameBytes(at: Int(id) - 1, body) }
-        let start = Int(node.nameOffset)
-        return page.names.withUnsafeBufferPointer { body(UnsafeBufferPointer(rebasing: $0[start..<start + Int(node.nameLength)])) }
+        guard let name = page.nodes.ownedName(Int(id & 255)) else {
+            return base!.search.withOriginalNameBytes(at: Int(id) - 1, body)
+        }
+        return page.names.withUnsafeBufferPointer { body(UnsafeBufferPointer(rebasing: $0[name.offset..<name.offset + name.length])) }
     }
     private static func hash(parent: UInt32, name: String) -> UInt32 {
         // Keep the previous tree's canonical String lookup semantics: Foundation
@@ -205,6 +333,7 @@ struct CompactTreeStorage {
         }
     }
     mutating func setEntry(_ entry: TreeEntry?, at id: UInt32) {
+        prepareMutation()
         let before = self[id]!.present
         records.set(entry, at: id)
         if before != (entry != nil) {
@@ -214,6 +343,7 @@ struct CompactTreeStorage {
         }
     }
     mutating func setObservation(_ observation: EntryObservation?, at id: UInt32) {
+        prepareMutation()
         records.setObservation(observation, at: id)
     }
     private mutating func setFirstChild(_ child: UInt32, of parent: UInt32) {
@@ -241,6 +371,7 @@ struct CompactTreeStorage {
             return existing
         }
         precondition(parent == 0 || self[parent] != nil)
+        prepareMutation()
         let id: UInt32
         if let reused = freeIDs.popLast() { id = reused }
         else {
@@ -254,6 +385,7 @@ struct CompactTreeStorage {
         pages[page]!.nodes[row].parent = parent
         pages[page]!.used += 1
         pages[page]!.setName(name, row: row)
+        if pages[page]!.used == 256 { pages[page]!.names.trimCapacity() }
         if let base {
             records.installBase(base, at: id)
             pages[page]!.nodes[row].present = true; count += 1
@@ -264,6 +396,7 @@ struct CompactTreeStorage {
         return id
     }
     mutating func removeLeaf(_ id: UInt32) {
+        prepareMutation()
         let node = self[id]!
         precondition(!node.present && node.firstChild == 0)
         if node.indexed { index.remove(id: id, hash: hash(id)) }
@@ -277,6 +410,7 @@ struct CompactTreeStorage {
     }
     /// The caller validates destination absence and the complete ancestor chain.
     mutating func move(_ id: UInt32, name: String, parent: UInt32) {
+        prepareMutation()
         if self[id]!.indexed { index.remove(id: id, hash: hash(id)) }
         detach(id); editPage(id >> 8)
         pages[id >> 8]!.nodes[Int(id & 255)].parent = parent

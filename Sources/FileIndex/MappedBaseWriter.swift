@@ -13,33 +13,46 @@ struct MappedBaseRecord {
 
 /// Immutable canonical input. The adapter must account for its own local-node to
 /// canonical-row translation; it must not hide a full-path dictionary here.
-protocol MappedBaseSource {
+protocol StreamedMappedBaseSource {
     var count: Int { get }
     var token: SnapshotToken { get }
     var stableSession: UUID { get }
     var nextStableID: UInt64 { get }
-    var searchColumns: [SnapshotColumnViews] { get }
     func forEachSearchColumn(_ visit: (SnapshotColumnViews) throws -> Void) throws
     /// Optional canonical-to-source row permutation of one borrowed scan block.
     var searchRowOrder: [UInt32]? { get }
     func forEachRecord(_ visit: (MappedBaseRecord) throws -> Void) throws
 }
 
-extension MappedBaseSource {
+/// Compatibility sources can retain borrowed columns. Pure streaming sources
+/// need only the scoped visitor, and cannot accidentally expose a whole arena.
+protocol MappedBaseSource: StreamedMappedBaseSource {
+    var searchColumns: [SnapshotColumnViews] { get }
+}
+extension StreamedMappedBaseSource {
     var searchRowOrder: [UInt32]? { nil }
+}
+extension MappedBaseSource {
     func forEachSearchColumn(_ visit: (SnapshotColumnViews) throws -> Void) throws {
         for column in searchColumns { try visit(column) }
     }
 }
 
 extension MappedBaseFormat {
-    static func stage<S: MappedBaseSource>(source: S, directory: URL, encoding: RecordEncoding = .blocked) throws -> StagedSegment {
-        try StagedSegment(directory: directory, rawWrite: { descriptor in try write(source: source, descriptor: descriptor, encoding: encoding) })
+    static func stage<S: StreamedMappedBaseSource>(source: S, directory: URL, encoding: RecordEncoding = .blocked,
+                                         compress: Bool = false) throws -> StagedSegment {
+        let file = try StagedSegment(directory: directory, rawWrite: { descriptor in try write(source: source, descriptor: descriptor, encoding: encoding) })
+        if compress, encoding == .blocked, file.byteCount >= 4 * 1024 * 1024,
+           FilesystemCompression.supports(directory), !CompressionControl.shared.isStopping {
+            _ = file.tryFilesystemCompression(digestRange: digestRange)
+        }
+        return file
     }
 
-    /// No complete payload allocation. Maximum integer scratch is two UInt32
-    /// row arrays for CSR; that scope ends before the ID permutation is sorted.
-    static func write<S: MappedBaseSource>(source: S, descriptor: Int32, encoding: RecordEncoding = .blocked) throws -> Int {
+    /// No complete payload allocation. A concrete tree lends its parent-row
+    /// bitmap for sparse CSR counters; other sources keep dense counters. That
+    /// scratch scope ends before the ID permutation is sorted.
+    static func write<S: StreamedMappedBaseSource>(source: S, descriptor: Int32, encoding: RecordEncoding = .blocked) throws -> Int {
         let count = source.count, searchRows = source.searchRowOrder
         guard count >= 0, count < Int(UInt32.max), source.nextStableID > 0 else { throw invalidIndex("mapped source bounds") }
         var rows = 0, names = 0, keys = 0, columnCount = 0
@@ -145,9 +158,11 @@ extension MappedBaseFormat {
 
         var unicode = [UInt8](repeating: 0, count: (count + 8) / 8)
         var increasingIDs = true, previousID: UInt64 = 0
+        var minimumID = UInt64.max, maximumID: UInt64 = 0
         // Scope the O(N) scratch so it cannot overlap the identity sort workspace.
         do {
-            var cursors = [UInt32](repeating: 0, count: count + 1)
+            var cursors = try MappedChildCursors(rowCount: count,
+                parentFlags: (source as? CanonicalTreeMappedSource)?.parentRowBitmap())
             let stagedKinds = count > 0 ? try MappedBaseScratchView(descriptor: descriptor,
                 section: layout[Int(Section.kinds.rawValue) - 1]) : nil
             var expectedRow = 0
@@ -160,10 +175,12 @@ extension MappedBaseFormat {
                 let parent = record.parent == .max ? 0 : Int(record.parent) + 1
                 if record.stableID <= previousID { increasingIDs = false }
                 previousID = record.stableID
+                minimumID = Swift.min(minimumID, record.stableID)
+                maximumID = Swift.max(maximumID, record.stableID)
                 if unicodeNames[expectedRow / 8] & UInt8(1 << (expectedRow % 8)) != 0 {
                     unicode[parent / 8] |= UInt8(1 << (parent % 8))
                 }
-                cursors[parent] += 1
+                try cursors.increment(parent: parent)
                 try output(.parents).integer(record.parent)
                 try output(.stableIDs).integer(record.stableID)
                 if encoding == .flat {
@@ -213,20 +230,14 @@ extension MappedBaseFormat {
             guard expectedRow == count else { throw invalidIndex("mapped source missing records") }
             unicodeNames.removeAll(keepingCapacity: false)
             try output(.parents).finish(); try output(.stableIDs).finish()
-            var running: UInt32 = 0
-            for index in cursors.indices {
-                try output(.childOffsets).integer(running)
-                let amount = cursors[index]; cursors[index] = running; running += amount
-            }
-            try output(.childOffsets).integer(running)
-            guard running == UInt32(count) else { throw invalidIndex("mapped source CSR count") }
+            try cursors.writeOffsets { try output(.childOffsets).integer($0) }
             if count > 0 {
                 let parents = try MappedBaseScratchView(descriptor: descriptor, section: layout[Int(Section.parents.rawValue) - 1])
                 var children = [UInt32](repeating: 0, count: count)
                 for row in 0..<count {
                     let parentRow: UInt32 = parents.integer(at: row)
                     let parent = parentRow == .max ? 0 : Int(parentRow) + 1
-                    let position = cursors[parent]; cursors[parent] += 1
+                    let position = try cursors.take(parent: parent)
                     children[Int(position)] = UInt32(row)
                     try output(.positions).integer(position)
                 }
@@ -240,10 +251,17 @@ extension MappedBaseFormat {
             for row in 0..<count { try output(.identityRows).integer(UInt32(row)) }
         } else if count > 0 {
             let ids = try MappedBaseScratchView(descriptor: descriptor, section: layout[Int(Section.stableIDs.rawValue) - 1])
-            var permutation = (0..<count).map(UInt32.init)
-            permutation.sort { lhs, rhs in
-                let a: UInt64 = ids.integer(at: Int(lhs)), b: UInt64 = ids.integer(at: Int(rhs))
-                return a == b ? lhs < rhs : a < b
+            let permutation: [UInt32]
+            if let inverse = try DenseIdentityRows.make(count: count, minimum: minimumID, maximum: maximumID,
+                valueAt: { row -> UInt64 in ids.integer(at: row) }) {
+                permutation = inverse
+            } else {
+                var sorted = (0..<count).map(UInt32.init)
+                sorted.sort { lhs, rhs in
+                    let a: UInt64 = ids.integer(at: Int(lhs)), b: UInt64 = ids.integer(at: Int(rhs))
+                    return a == b ? lhs < rhs : a < b
+                }
+                permutation = sorted
             }
             var previous: UInt64 = 0
             for row in permutation {
@@ -337,7 +355,7 @@ private final class MappedBaseScratchView {
     deinit { munmap(memory, length) }
 }
 
-private enum MappedBaseIO {
+enum MappedBaseIO {
     static func store<T: FixedWidthInteger>(_ value: T, in bytes: UnsafeMutableRawBufferPointer, at offset: Int) {
         bytes.storeBytes(of: value.littleEndian, toByteOffset: offset, as: T.self)
     }

@@ -31,7 +31,7 @@ final class PagedSnapshotTests: XCTestCase {
         let flat = try snapshot.materialized()
         XCTAssertEqual(flat.search.archiveColumns(), packed.search.archiveColumns(), file: file, line: line)
         XCTAssertEqual(flat.parents, packed.parents, file: file, line: line)
-        XCTAssertEqual(flat.metadata, packed.metadata, file: file, line: line)
+        XCTAssertEqual(flat.metadata, packed.metadata.materialized, file: file, line: line)
         // GUI row access must stay aligned through page splits, deletions and old snapshots.
         for row in 0..<snapshot.count {
             XCTAssertEqual(snapshot.metadata(at: row), packed.metadata[row], file: file, line: line)

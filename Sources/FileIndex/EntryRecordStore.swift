@@ -13,10 +13,14 @@ final class EntryRecordPage {
     // A missing override inherits the mapped observation. An explicit nil must
     // clear it without clearing the other 255 rows of this page.
     private var observed0: UInt64 = 0, observed1: UInt64 = 0, observed2: UInt64 = 0, observed3: UInt64 = 0
-    // Overrides are sorted by row; the existing bitmap supplies their ranks.
-    // This avoids a hash table per modified page and keeps half-full pages sparse.
+    // The changed bitmap covers both real overrides and deletion tombstones.
+    // Unchanged rows need one presence check; ranks count only real overrides.
     private var changes: [TreeEntry] = []
     private var changed0: UInt64 = 0, changed1: UInt64 = 0, changed2: UInt64 = 0, changed3: UInt64 = 0
+    // Mapped/projected deletions need no record payload. Owned dense pages
+    // clear their values directly so their hot readers need no deletion branch.
+    // Real overrides and tombstones are disjoint; readers still see Self.empty.
+    private var deleted0: UInt64 = 0, deleted1: UInt64 = 0, deleted2: UInt64 = 0, deleted3: UInt64 = 0
     fileprivate init() { values = [TreeEntry](repeating: Self.empty, count: 256); first = 0 }
     fileprivate init(base: MappedEntryRecords, page: UInt32) { self.base = base; first = Int(page) * 256 - 1 }
     fileprivate init(projecting source: EntryRecordPage, devices: DeviceNumberTranslation) {
@@ -29,6 +33,7 @@ final class EntryRecordPage {
         observed0 = source.observed0; observed1 = source.observed1
         observed2 = source.observed2; observed3 = source.observed3
         changed0 = source.changed0; changed1 = source.changed1; changed2 = source.changed2; changed3 = source.changed3
+        deleted0 = source.deleted0; deleted1 = source.deleted1; deleted2 = source.deleted2; deleted3 = source.deleted3
     }
     fileprivate func copy() -> EntryRecordPage { EntryRecordPage(copying: self) }
     @inline(__always) private func hasChange(_ row: Int) -> Bool {
@@ -40,15 +45,52 @@ final class EntryRecordPage {
         default: return changed3 & bit != 0
         }
     }
-    /// Number of overrides strictly before row, including the end sentinel 256.
+    @inline(__always) private func hasDeletion(_ row: Int) -> Bool {
+        let bit = UInt64(1) << (row & 63)
+        switch row >> 6 {
+        case 0: return deleted0 & bit != 0
+        case 1: return deleted1 & bit != 0
+        case 2: return deleted2 & bit != 0
+        default: return deleted3 & bit != 0
+        }
+    }
+    private func markDeletion(_ row: Int, present: Bool) {
+        let bit = UInt64(1) << (row & 63)
+        switch row >> 6 {
+        case 0: deleted0 = present ? deleted0 | bit : deleted0 & ~bit
+        case 1: deleted1 = present ? deleted1 | bit : deleted1 & ~bit
+        case 2: deleted2 = present ? deleted2 | bit : deleted2 & ~bit
+        default: deleted3 = present ? deleted3 | bit : deleted3 & ~bit
+        }
+    }
+    private func markChange(_ row: Int) {
+        let bit = UInt64(1) << (row & 63)
+        switch row >> 6 {
+        case 0: changed0 |= bit
+        case 1: changed1 |= bit
+        case 2: changed2 |= bit
+        default: changed3 |= bit
+        }
+    }
+    private func deletionRank(_ row: Int) -> Int {
+        let mask = (UInt64(1) << (row & 63)) - 1
+        switch row >> 6 {
+        case 0: return (deleted0 & mask).nonzeroBitCount
+        case 1: return deleted0.nonzeroBitCount + (deleted1 & mask).nonzeroBitCount
+        case 2: return deleted0.nonzeroBitCount + deleted1.nonzeroBitCount + (deleted2 & mask).nonzeroBitCount
+        case 3: return deleted0.nonzeroBitCount + deleted1.nonzeroBitCount + deleted2.nonzeroBitCount + (deleted3 & mask).nonzeroBitCount
+        default: return deleted0.nonzeroBitCount + deleted1.nonzeroBitCount + deleted2.nonzeroBitCount + deleted3.nonzeroBitCount
+        }
+    }
+    /// Number of real overrides strictly before row, including sentinel 256.
     @inline(__always) private func changeRank(_ row: Int) -> Int {
         let mask = (UInt64(1) << (row & 63)) - 1
         switch row >> 6 {
-        case 0: return (changed0 & mask).nonzeroBitCount
-        case 1: return changed0.nonzeroBitCount + (changed1 & mask).nonzeroBitCount
-        case 2: return changed0.nonzeroBitCount + changed1.nonzeroBitCount + (changed2 & mask).nonzeroBitCount
-        case 3: return changed0.nonzeroBitCount + changed1.nonzeroBitCount + changed2.nonzeroBitCount + (changed3 & mask).nonzeroBitCount
-        default: return changed0.nonzeroBitCount + changed1.nonzeroBitCount + changed2.nonzeroBitCount + changed3.nonzeroBitCount
+        case 0: return (changed0 & ~deleted0 & mask).nonzeroBitCount
+        case 1: return (changed0 & ~deleted0).nonzeroBitCount + (changed1 & ~deleted1 & mask).nonzeroBitCount
+        case 2: return (changed0 & ~deleted0).nonzeroBitCount + (changed1 & ~deleted1).nonzeroBitCount + (changed2 & ~deleted2 & mask).nonzeroBitCount
+        case 3: return (changed0 & ~deleted0).nonzeroBitCount + (changed1 & ~deleted1).nonzeroBitCount + (changed2 & ~deleted2).nonzeroBitCount + (changed3 & ~deleted3 & mask).nonzeroBitCount
+        default: return (changed0 & ~deleted0).nonzeroBitCount + (changed1 & ~deleted1).nonzeroBitCount + (changed2 & ~deleted2).nonzeroBitCount + (changed3 & ~deleted3).nonzeroBitCount
         }
     }
     @inline(__always) private func hasObservationOverride(_ row: Int) -> Bool {
@@ -74,7 +116,7 @@ final class EntryRecordPage {
         guard let base, base.isMapped else { return 0 }
         let lower = max(0, -first), upper = min(256, base.count - first)
         guard upper > lower else { return 0 }
-        return upper - lower - (changeRank(upper) - changeRank(lower))
+        return upper - lower - (changeRank(upper) - changeRank(lower)) - (deletionRank(upper) - deletionRank(lower))
     }
     private func isMapped(_ row: Int) -> Bool {
         guard values == nil, !hasChange(row) else { return false }
@@ -89,27 +131,49 @@ final class EntryRecordPage {
     }
     fileprivate func set(_ entry: TreeEntry?, at row: Int) {
         if values != nil { values![row] = entry ?? Self.empty; return }
-        let rank = changeRank(row)
-        if hasChange(row) { changes[rank] = entry ?? Self.empty }
-        else { changes.insert(entry ?? Self.empty, at: rank) }
-        let bit = UInt64(1) << (row & 63)
-        switch row >> 6 {
-        case 0: changed0 |= bit
-        case 1: changed1 |= bit
-        case 2: changed2 |= bit
-        default: changed3 |= bit
+        guard let entry else {
+            if hasChange(row), !hasDeletion(row) {
+                changes.remove(at: changeRank(row))
+                if changes.isEmpty { changes = [] }
+            }
+            markDeletion(row, present: true); markChange(row)
+            markObservationOverride(row, present: false)
+            if observed0 | observed1 | observed2 | observed3 == 0 { observations = nil }
+            return
         }
+        let replacesRealValue = hasChange(row) && !hasDeletion(row)
+        markDeletion(row, present: false)
+        let rank = changeRank(row)
+        if replacesRealValue { changes[rank] = entry }
+        else {
+            // The sparse page becomes dense above 128 real overrides. Do not
+            // let Array's geometric growth reserve beyond that useful limit.
+            if changes.count == changes.capacity, changes.count < 128 {
+                changes.reserveCapacity(min(128, max(1, changes.count * 2)))
+            }
+            changes.insert(entry, at: rank)
+        }
+        markChange(row)
         // Bound the sparse overlay. Dense changes fall back to one ordinary
         // record page, never a whole-base materialization or overlay chain.
         if changes.count > 128 {
             values = (0..<256).map { self[$0] }
             base = nil; projection = nil; observations = nil; changes = []
             changed0 = 0; changed1 = 0; changed2 = 0; changed3 = 0
+            deleted0 = 0; deleted1 = 0; deleted2 = 0; deleted3 = 0
             observed0 = 0; observed1 = 0; observed2 = 0; observed3 = 0
         }
     }
     fileprivate func setObservation(_ observation: EntryObservation?, at row: Int) {
         if values != nil { values![row].observation = observation; return }
+        if hasDeletion(row) {
+            // Direct record-store callers may explicitly observe an empty slot.
+            // Preserve that old API result rather than revive inherited metadata.
+            guard let observation else { return }
+            var entry = Self.empty; entry.observation = observation
+            set(entry, at: row)
+            return
+        }
         if hasChange(row) { changes[changeRank(row)].observation = observation; return }
         let inherited: EntryObservation?
         if let projection { inherited = projection.devices.entry(projection.source[row]).observation }
@@ -126,7 +190,7 @@ final class EntryRecordPage {
     }
     @inline(__always) subscript(_ row: Int) -> TreeEntry {
         if let values { return values[row] }
-        if hasChange(row) { return changes[changeRank(row)] }
+        if hasChange(row) { return hasDeletion(row) ? Self.empty : changes[changeRank(row)] }
         if let projection {
             let entry = projection.devices.entry(projection.source[row])
             return hasObservationOverride(row) ? observations![row].applying(to: entry) : entry
@@ -139,14 +203,14 @@ final class EntryRecordPage {
     /// bitmap bypasses rank calculation for every unchanged mapped row.
     @inline(__always) func metadata(at row: Int) -> EntryMetadata {
         if let values { return values[row].metadata }
-        if hasChange(row) { return changes[changeRank(row)].metadata }
+        if hasChange(row) { return hasDeletion(row) ? Self.empty.metadata : changes[changeRank(row)].metadata }
         if let projection { return projection.devices.metadata(projection.source.metadata(at: row)) }
         guard let base, first + row >= 0, first + row < base.count else { return Self.empty.metadata }
         return base.metadata(at: first + row)
     }
     func sortKey<Key: RecordSortKey>(at row: Int, as type: Key.Type) -> Key {
         if let values { return Key(metadata: values[row].metadata) }
-        if hasChange(row) { return Key(metadata: changes[changeRank(row)].metadata) }
+        if hasChange(row) { return Key(metadata: hasDeletion(row) ? Self.empty.metadata : changes[changeRank(row)].metadata) }
         // Device-number projection changes neither size nor modification time.
         if let projection { return projection.source.sortKey(at: row, as: type) }
         guard let base, first + row >= 0, first + row < base.count else { return Key(metadata: Self.empty.metadata) }
@@ -159,7 +223,10 @@ final class EntryRecordPage {
             return try projection.source.withSortKeys(type) { at in
                 try withoutActuallyEscaping(at) { read in
                     try body { row in
-                        self.hasChange(row) ? Key(metadata: self.changes[self.changeRank(row)].metadata) : read(row)
+                        if self.hasChange(row) {
+                            return Key(metadata: self.hasDeletion(row) ? Self.empty.metadata : self.changes[self.changeRank(row)].metadata)
+                        }
+                        return read(row)
                     }
                 }
             }
@@ -168,7 +235,9 @@ final class EntryRecordPage {
         return try base.withSortKeys(type) { at in
             try withoutActuallyEscaping(at) { read in
                 try body { row in
-                    if self.hasChange(row) { return Key(metadata: self.changes[self.changeRank(row)].metadata) }
+                    if self.hasChange(row) {
+                        return Key(metadata: self.hasDeletion(row) ? Self.empty.metadata : self.changes[self.changeRank(row)].metadata)
+                    }
                     guard self.first + row >= 0, self.first + row < base.count else { return Key(metadata: Self.empty.metadata) }
                     return read(self.first + row)
                 }
@@ -181,7 +250,7 @@ final class EntryRecordPage {
         if let values { return try body { values[$0].metadata } }
         if let projection {
             return try body { row in
-                if self.hasChange(row) { return self.changes[self.changeRank(row)].metadata }
+                if self.hasChange(row) { return self.hasDeletion(row) ? Self.empty.metadata : self.changes[self.changeRank(row)].metadata }
                 return projection.devices.metadata(projection.source.metadata(at: row))
             }
         }
@@ -191,7 +260,7 @@ final class EntryRecordPage {
             // mapping borrow while composing page overrides with the base.
             try withoutActuallyEscaping(at) { read in
                 try body { row in
-                    if self.hasChange(row) { return self.changes[self.changeRank(row)].metadata }
+                    if self.hasChange(row) { return self.hasDeletion(row) ? Self.empty.metadata : self.changes[self.changeRank(row)].metadata }
                     guard self.first + row >= 0, self.first + row < base.count else { return Self.empty.metadata }
                     return read(self.first + row)
                 }
@@ -299,8 +368,23 @@ final class PageEntries: RandomAccessCollection {
     }
     convenience init(paths: PagePaths, table: EntryTable) throws {
         var lookup = table.makePathLookup()
-        let nodes = try paths.map { path -> UInt32 in
-            guard let id = lookup.localNode(at: path), let local = UInt32(exactly: id) else {
+        var priorParent: PagePaths.ParentLookupKey?, parent: UInt32 = 0
+        let nodes = try paths.indices.map { row -> UInt32 in
+            let key = paths.parentLookupKey(at: row)
+            if key != priorParent {
+                let prefix = paths.parent(at: row)
+                if recoveryPathEqual(prefix, table.root) || table.root == "/" && prefix.isEmpty { parent = 0 }
+                else {
+                    guard let id = lookup.localNode(at: prefix), let local = UInt32(exactly: id) else {
+                        throw invalidIndex("missing shared record parent")
+                    }
+                    parent = local
+                }
+                priorParent = key
+            }
+            let name = paths.name(at: row)
+            guard !name.isEmpty, name != ".", name != "..", !name.utf8.contains(47),
+                  let local = table.childNode(name: name, parent: parent) else {
                 throw invalidIndex("missing shared record path")
             }
             return local

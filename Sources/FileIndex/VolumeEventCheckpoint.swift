@@ -122,10 +122,10 @@ struct VolumeEventScope: Codable, Equatable {
         return result
     }
 
-    func boundaries() -> [String: UInt64] {
+    func boundaries(using lookup: ((Int32, TimeInterval) -> UInt64)? = nil) -> [String: UInt64] {
         let now = Date().timeIntervalSince1970
         return Dictionary(uniqueKeysWithValues: volumes.compactMap { volume in
-            volume.binding.map { (volume.key, FSEventsGetLastEventIdForDeviceBeforeTime($0.device, now)) }
+            volume.binding.map { (volume.key, lookup?($0.device, now) ?? FSEventsGetLastEventIdForDeviceBeforeTime($0.device, now)) }
         })
     }
     /// FSEvents.h documents GetLastEventIdForDeviceBeforeTime as a conservative
@@ -164,17 +164,19 @@ struct VolumeEventCheckpoint: Codable, Equatable {
 /// Persistent per-volume streams plus a live host guard for mount/control events
 /// and volumes without a journal. The guard's host IDs never become durable IDs.
 final class VolumeFileEvents {
-    let startCheckpoint: VolumeEventCheckpoint
+    private(set) var startCheckpoint: VolumeEventCheckpoint
     private var streams: [FileEvents] = []
     private var directoryHistoryStreams: [FileEvents] = []
     private var guardStream: FileEvents?
     private let historical: Bool
 
     init(scope: VolumeEventScope, since: VolumeEventCheckpoint? = nil,
+         deviceHistoryBoundary: ((Int32, TimeInterval) -> UInt64)? = nil,
          handler: @escaping ([FileEvent]) -> Void) throws {
         // Capture EVERY boundary before starting any stream. A full scan publishes
         // these conservative boundaries, never IDs for changes not yet applied.
-        let boundaries = scope.boundaries()
+        let boundaries = scope.boundaries(using: deviceHistoryBoundary)
+        guard boundaries.values.allSatisfy({ $0 < UInt64.max }) else { throw invalidIndex("invalid per-volume event boundary") }
         if let since, !since.canResume(in: scope, currentEventIDs: scope.cursorCeilings()) {
             throw invalidIndex("invalid per-volume event checkpoint")
         }
@@ -198,6 +200,21 @@ final class VolumeFileEvents {
             }
             guard scope.isCurrent() else { throw invalidIndex("mounted volume scope changed while starting streams") }
         } catch { stop(); throw error }
+    }
+    /// Invoked only immediately before a required full scan, never for a normal
+    /// saved-index restore. Keep every volume's namespace independent.
+    func prepareInitialBoundary(seed capture: ((RootBinding, String) -> UInt64)? = nil) throws {
+        guard !historical else { return }
+        let scope = startCheckpoint.scope
+        for volume in scope.volumes {
+            guard let binding = volume.binding, startCheckpoint.cursors[volume.key] == 0 else { continue }
+            // An index stored on another volume cannot supply this one's cursor.
+            let seed = capture?(binding, scope.storage) ??
+                JournalBoundarySeed.capture(binding: binding, storage: scope.storage)
+            guard seed < UInt64.max else { throw invalidIndex("invalid per-volume journal marker boundary") }
+            startCheckpoint.cursors[volume.key] = seed
+        }
+        guard scope.isCurrent() else { throw invalidIndex("mounted volume scope changed while seeding streams") }
     }
     func waitForHistory(seconds: Double = 5) -> Bool {
         guard historical else { return true }

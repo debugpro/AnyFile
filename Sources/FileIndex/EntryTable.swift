@@ -8,12 +8,17 @@ struct EntryTable: Sequence, Equatable {
     /// Copies share local coordinates; a new scan creates a new coordinate space.
     let lineage = UUID()
     private var nodes = CompactTreeStorage()
+    /// True only for an unchanged captured COW view, not merely equal row IDs.
+    func sameStorageView(as other: EntryTable) -> Bool {
+        lineage == other.lineage && recoveryPathEqual(root, other.root) && nodes.sameStorageView(as: other.nodes)
+    }
     var count: Int { nodes.count }
     var storageBytes: Int { nodes.storageBytes }
     var mappedRecordRows: Int { nodes.mappedRecordRows }
     var coordinateLimit: Int { nodes.coordinateLimit }
     var mutableHierarchyPages: Int { nodes.allocatedPages }
     var ownedHierarchyNameBytes: Int { nodes.nameBytes }
+    var ownedHierarchyNameCapacityBytes: Int { nodes.nameCapacityBytes }
     var mappedIdentityBase: MappedIdentityColumns? { nodes.mappedIdentityBase }
     func remappingDevices(_ devices: DeviceNumberTranslation) throws -> EntryTable {
         // Validate every present row without constructing paths or copying records.
@@ -41,6 +46,8 @@ struct EntryTable: Sequence, Equatable {
         return (nodes.insert(name: name, entry: entry, parent: parent), true)
     }
     func childNode(name: String, parent: UInt32) -> UInt32? { nodes.find(name: name, parent: parent) }
+    func borrowedNameSource(_ id: UInt32) -> (base: MappedTreeBase, row: Int)? { nodes.borrowedNameSource(id) }
+    func nameBytesEqual(_ name: String, at id: UInt32) -> Bool { nodes.nameBytesEqual(name, at: id) }
     mutating func remove(atNode id: UInt32) {
         guard nodes[id]?.present == true else { return }
         nodes.setEntry(nil, at: id)
@@ -127,6 +134,45 @@ struct EntryTable: Sequence, Equatable {
             names.append(nodes.name(current)); current = node.parent
         }
         return (root == "/" ? "" : root) + "/" + names.reversed().joined(separator: "/")
+    }
+    /// Direct UTF-8 construction avoids intermediate component Strings and
+    /// joining buffers. Existing path(atNode:) remains the independent oracle.
+    func pathUTF8(atNode id: UInt64) -> String? {
+        if id == 0 { return root }
+        guard var current = UInt32(exactly: id) else { return nil }
+        var chain: [UInt32] = []
+        let rootCount = root == "/" ? 0 : root.utf8.count
+        var capacity = rootCount
+        while current != 0 {
+            guard chain.count < coordinateLimit, let node = nodes[current] else { return nil }
+            let length = nodes.withNameUTF8(current) { $0.count }
+            let (withName, nameOverflow) = capacity.addingReportingOverflow(length)
+            let (withSlash, slashOverflow) = withName.addingReportingOverflow(1)
+            guard !nameOverflow, !slashOverflow else { return nil }
+            capacity = withSlash; chain.append(current); current = node.parent
+        }
+        var prefix = root
+        return String(unsafeUninitializedCapacity: capacity) { output in
+            var offset = 0
+            if rootCount > 0 {
+                prefix.withUTF8 { bytes in
+                    output.baseAddress!.initialize(from: bytes.baseAddress!, count: bytes.count)
+                    offset += bytes.count
+                }
+            }
+            for node in chain.reversed() {
+                output.baseAddress!.advanced(by: offset).initialize(to: 47)
+                offset += 1
+                nodes.withNameUTF8(node) { bytes in
+                    if !bytes.isEmpty {
+                        output.baseAddress!.advanced(by: offset).initialize(from: bytes.baseAddress!, count: bytes.count)
+                        offset += bytes.count
+                    }
+                }
+            }
+            assert(offset == capacity)
+            return offset
+        }
     }
     private mutating func ensure(_ path: String) -> UInt32 {
         guard let parts = components(path) else { preconditionFailure("entry outside tree root") }
@@ -326,6 +372,21 @@ struct EntryTable: Sequence, Equatable {
             if let entry = nodes.entry(at: id) { try body(UInt64(id), path, nodes.name(id), entry) }
         }
     }
+    /// Same canonical task order as the path cursor, with no complete path
+    /// construction. Used only while pinning this immutable coordinate view.
+    func forEachCanonicalID(_ body: (UInt32) throws -> Void) rethrows {
+        struct Frame { let tasks: [UInt64]; var next = 0 }
+        var stack = [Frame(tasks: nodes.canonicalTasks(0))]
+        while !stack.isEmpty {
+            let last = stack.count - 1
+            if stack[last].next == stack[last].tasks.count { stack.removeLast(); continue }
+            let task = stack[last].tasks[stack[last].next]
+            stack[last].next += 1
+            let id = UInt32(task >> 1)
+            if task & 1 == 0 { try body(id) }
+            else { stack.append(Frame(tasks: nodes.canonicalTasks(id))) }
+        }
+    }
     /// Stream exact UTF-8 path order. Only active ancestor prefixes and integer
     /// sibling tasks survive a callback; wide directories never queue Strings.
     /// Iterative traversal also avoids call-stack growth for deep hierarchies.
@@ -347,6 +408,34 @@ struct EntryTable: Sequence, Equatable {
             else { stack.append(Frame(prefix: path + "/", tasks: nodes.canonicalTasks(id))) }
         }
     }
+    /// Prototype pull cursor captures immutable COW nodes. Only ancestor paths
+    /// and integer sibling tasks survive each next() call.
+    struct CanonicalCursor {
+        private struct Frame {
+            let prefix: String
+            let tasks: [UInt64]
+            var next = 0
+        }
+        private let nodes: CompactTreeStorage
+        private var stack: [Frame]
+        fileprivate init(nodes: CompactTreeStorage, root: String) {
+            self.nodes = nodes
+            stack = [Frame(prefix: root == "/" ? "/" : root + "/", tasks: nodes.canonicalTasks(0))]
+        }
+        mutating func next() -> (id: UInt32, path: String)? {
+            while !stack.isEmpty {
+                let last = stack.count - 1
+                if stack[last].next == stack[last].tasks.count { stack.removeLast(); continue }
+                let task = stack[last].tasks[stack[last].next]
+                stack[last].next += 1
+                let id = UInt32(task >> 1), path = stack[last].prefix + nodes.name(id)
+                if task & 1 == 0 { return (id, path) }
+                stack.append(Frame(prefix: path + "/", tasks: nodes.canonicalTasks(id)))
+            }
+            return nil
+        }
+    }
+    func makeCanonicalCursor() -> CanonicalCursor { CanonicalCursor(nodes: nodes, root: root) }
     static func == (lhs: EntryTable, rhs: EntryTable) -> Bool {
         lhs.count == rhs.count && lhs.allSatisfy { rhs[$0.key] == $0.value }
     }

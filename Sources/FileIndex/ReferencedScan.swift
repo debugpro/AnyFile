@@ -22,7 +22,7 @@ struct ReferencedScan {
     let reference: EntryTable
     let parents: [UInt32]
     let references: [UInt32]
-    let changes: [ChangedRow]
+    let changes: ReferencedChanges
     let devices: Set<UInt64>
 
     func forEachRow(_ body: (String, UInt32, TreeEntry) throws -> Void) throws {
@@ -31,7 +31,7 @@ struct ReferencedScan {
         }
         var changed = 0
         for row in parents.indices {
-            if changed < changes.count, changes[changed].row == row {
+            if changed < changes.count, changes.row(at: changed) == row {
                 let item = changes[changed]
                 try body(item.name, parents[row], item.entry)
                 changed += 1
@@ -52,11 +52,12 @@ struct ReferencedScanBuilder {
     private let rootNode: UInt32
     private var parents: [UInt32] = []
     private var references: [UInt32] = []
-    private var changes: [ReferencedScan.ChangedRow] = []
+    private var changes: ReferencedChangesBuilder
     private var devices = Set<UInt64>()
 
     init(reference: EntryTable, rootNode: UInt32 = 0, capacityHint: Int? = nil) {
         self.reference = reference
+        changes = ReferencedChangesBuilder(reference: reference)
         self.rootNode = rootNode
         let capacity = capacityHint ?? reference.count
         parents.reserveCapacity(capacity); references.reserveCapacity(capacity)
@@ -70,18 +71,21 @@ struct ReferencedScanBuilder {
         let node = parentNode == .max ? nil : reference.childNode(name: name, parent: parentNode)
         // Canonical-equivalent names may have different raw bytes. Preserve what
         // the scan saw rather than silently borrowing the other representation.
-        let unchanged = node.map {
-            observedEqual(reference.entry(atNode: UInt64($0)), entry) &&
-                reference.edge(atNode: UInt64($0))!.name.utf8.elementsEqual(name.utf8)
-        } ?? false
-        if !unchanged { changes.append(.init(row: parents.count, name: name, entry: entry)) }
+        let sameName = node.map { reference.nameBytesEqual(name, at: $0) } ?? false
+        let unchanged = sameName && node.map { observedEqual(reference.entry(atNode: UInt64($0)), entry) } == true
+        if !unchanged {
+            try changes.append(row: parents.count, name: name, borrowedName: sameName ? node : nil, entry: entry)
+        }
         parents.append(parent); references.append(node ?? .max)
         devices.insert(entry.metadata.device)
     }
 
-    func finish(summary: ScanSummary) -> ReferencedScan {
-        ReferencedScan(summary: summary, reference: reference, parents: parents, references: references,
-                       changes: changes, devices: devices)
+    mutating func finish(summary: ScanSummary) throws -> ReferencedScan {
+        guard summary.count == parents.count, references.count == parents.count else {
+            throw invalidIndex("reference scan summary count")
+        }
+        return ReferencedScan(summary: summary, reference: reference, parents: parents, references: references,
+                       changes: try changes.finish(), devices: devices)
     }
 }
 
@@ -99,7 +103,7 @@ enum DirectoryScan {
     }
     func containsDevice(otherThan device: UInt64) -> Bool {
         switch self {
-        case .full(let s): return s.metadata.contains { $0.device != device }
+        case .full(let s): return s.metadata.containsDevice(otherThan: device)
         case .referenced(let s): return s.devices.contains { $0 != device }
         }
     }

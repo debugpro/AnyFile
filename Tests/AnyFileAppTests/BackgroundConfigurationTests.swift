@@ -2,6 +2,7 @@ import XCTest
 import Foundation
 import Darwin
 import ServiceManagement
+import AnyFileRuntime
 @testable import AnyFileApp
 
 final class BackgroundConfigurationTests: XCTestCase {

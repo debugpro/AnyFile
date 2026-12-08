@@ -100,6 +100,39 @@ final class MappedQueryPagesTests: XCTestCase {
         XCTAssertTrue(try FilePage.rebuilding(base, changes: clear, indices: Array(clear.indices), root: "/fixture").isEmpty)
     }
 
+    func testOrderedMergePreservesCanonicalAliasesAndNewChineseNames() throws {
+        let (_, snapshot) = try fixture(6000), base = snapshot.pages[0]
+        let unicode = try XCTUnwrap(base.paths.first { $0.contains("Café") })
+        let original = try XCTUnwrap(base.paths.firstIndex(of: unicode)), entry = base.entries[original]
+        let composed = unicode.precomposedStringWithCanonicalMapping
+        let alias = Data(unicode.utf8) == Data(composed.utf8) ? unicode.decomposedStringWithCanonicalMapping : composed
+        XCTAssertNotEqual(Data(unicode.utf8), Data(alias.utf8))
+        let replacement = TreeEntry(kind: 7, metadata: entry.metadata, observation: entry.observation)
+        for edits in [
+            [DeltaChange(relativePath: String(alias.dropFirst("/fixture/".count)), entry: replacement)],
+            [DeltaChange(relativePath: String(alias.dropFirst("/fixture/".count)), entry: nil)],
+            [DeltaChange(relativePath: "目录/新文件-中文.txt", entry: entry)],
+            [DeltaChange(relativePath: String(unicode.dropFirst("/fixture/".count)), entry: replacement)]
+        ] {
+            var expected = Dictionary(uniqueKeysWithValues: zip(base.paths, base.entries))
+            for edit in edits {
+                let path = "/fixture/" + edit.relativePath
+                if let value = edit.entry { expected[path] = value } else { expected.removeValue(forKey: path) }
+            }
+            let paths = expected.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+            let pages = try FilePage.rebuilding(base, changes: edits, indices: Array(edits.indices), root: "/fixture")
+            XCTAssertEqual(pages.flatMap { $0.paths.map { Data($0.utf8) } }, paths.map { Data($0.utf8) })
+            XCTAssertEqual(pages.flatMap { Array($0.entries) }, paths.map { expected[$0]! })
+            var offset = 0
+            for page in pages {
+                let selected = Array(paths[offset..<offset + page.paths.count])
+                let reference = try FilePage(paths: selected, entries: selected.map { expected[$0]! })
+                XCTAssertEqual(page.search.archiveColumns(), reference.search.archiveColumns())
+                offset += page.paths.count
+            }
+        }
+    }
+
     func testCarriedOriginsRemainBoundedAcrossRepeatedEditsAndReleasePredecessors() throws {
         let (tree, legacy) = try fixture(6000)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("carried-origin-history-" + UUID().uuidString)

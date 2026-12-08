@@ -53,6 +53,30 @@ struct PagePaths: RandomAccessCollection {
     private let storage: Storage
     private let names: IndexSnapshot
     private let parentLayout: ParentLayout
+    /// Identifies one exact immutable parent value without building its path.
+    /// A key is valid only while this path page retains its source owners.
+    struct ParentLookupKey: Equatable {
+        let owner: ObjectIdentifier
+        let coordinate: UInt32
+    }
+    func parentLookupKey(at row: Int) -> ParentLookupKey {
+        func baseKey(_ base: BasePathColumns, _ physical: Int) -> ParentLookupKey {
+            ParentLookupKey(owner: ObjectIdentifier(base), coordinate: base.parents[physical])
+        }
+        switch storage {
+        case .base(let base, let first): return baseKey(base, first + row)
+        case .owned(_, let rows):
+            return ParentLookupKey(owner: ObjectIdentifier(parentLayout), coordinate: UInt32(rows[row]))
+        case .fragments(let fragments):
+            let value = fragments.resolve(row)
+            switch value.source.payload {
+            case .base(let base, let first): return baseKey(base, first + value.row)
+            case .owned(_, let rows):
+                return ParentLookupKey(owner: ObjectIdentifier(value.source.layout), coordinate: UInt32(rows[value.row]))
+            }
+        }
+    }
+    func name(at row: Int) -> String { names.name(at: row) }
     var startIndex: Int { 0 }
     var endIndex: Int { names.count }
     var parentCount: Int {
@@ -193,8 +217,11 @@ struct PagePaths: RandomAccessCollection {
     }
     /// Callers prove the exact full-path origin of every borrowed row. Only flat
     /// parent sources survive publication; old names and intermediate maps die.
-    init(composing input: [PagePaths], addresses: [UInt32], names: IndexSnapshot, fallbackPaths: [String]) {
-        precondition(addresses.count == names.count && fallbackPaths.count == names.count && names.count <= Int(UInt16.max))
+    init(composing input: [PagePaths], addresses: [UInt32], names: IndexSnapshot, fallbackPaths: @autoclosure () -> [String]) {
+        precondition(addresses.count == names.count && names.count <= Int(UInt16.max))
+        func materializedPaths() -> [String] {
+            let paths = fallbackPaths(); precondition(paths.count == names.count); return paths
+        }
         var sources: [ParentSource] = [], slots: [ObjectIdentifier: Int] = [:]
         var flattened: [UInt32] = [], usedParents = Set<UInt32>()
         var retainedBytes = 0, liveBytes = 0
@@ -207,7 +234,7 @@ struct PagePaths: RandomAccessCollection {
             if let existing = slots[identity] { slot = existing }
             else {
                 guard sources.count < 16 else {
-                    self = Self.coalescingParents(input, addresses: addresses, names: names, paths: fallbackPaths); return
+                    self = Self.coalescingParents(input, addresses: addresses, names: names, paths: materializedPaths()); return
                 }
                 slot = sources.count; slots[identity] = slot; sources.append(value.source)
                 retainedBytes += value.source.ownedBytes
@@ -220,7 +247,7 @@ struct PagePaths: RandomAccessCollection {
             flattened.append(UInt32(slot) << 16 | UInt32(value.row))
         }
         guard retainedBytes <= Swift.max(65_536, liveBytes * 2) else {
-            self = Self.coalescingParents(input, addresses: addresses, names: names, paths: fallbackPaths); return
+            self = Self.coalescingParents(input, addresses: addresses, names: names, paths: materializedPaths()); return
         }
         self.init(storage: .fragments(ParentFragments(sources: sources, addresses: flattened)), names: names, parentLayout: ParentLayout())
     }

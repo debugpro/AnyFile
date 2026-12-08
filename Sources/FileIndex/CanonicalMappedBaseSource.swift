@@ -20,7 +20,7 @@ struct CanonicalMappedBaseSource: MappedBaseSource {
     }
     /// Retain scan columns once; only row permutations are materialized.
     init(initial: ScannedIndex, session: UUID = UUID()) throws {
-        let order = try CanonicalScan.rowOrder(initial).map { UInt32($0) }
+        let order = try CanonicalScan.rowOrder(initial)
         var rows = [UInt32](repeating: 0, count: order.count)
         for (canonical, original) in order.enumerated() { rows[Int(original)] = UInt32(canonical) }
         scanned = initial; stableSession = session
@@ -31,8 +31,9 @@ struct CanonicalMappedBaseSource: MappedBaseSource {
             let original = searchRowOrder.map { Int($0[row]) } ?? row
             let parent = scanned.parents[original]
             let canonicalParent = parent == .max ? .max : canonicalRows?[Int(parent)] ?? parent
+            let entry = scanned.entry(at: original)
             try visit(MappedBaseRecord(row: row, parent: canonicalParent,
-                metadata: scanned.metadata[original], observation: scanned.observations?[original],
+                metadata: entry.metadata, observation: entry.observation,
                 stableID: UInt64(row) + 1))
         }
     }

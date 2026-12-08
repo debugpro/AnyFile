@@ -33,7 +33,7 @@ final class SnapshotFragmentsTests: XCTestCase {
                         kinds.withUnsafeBufferPointer { kinds in
                             needle.withUnsafeBufferPointer { needle in
                                 em_search_fragments(sources.baseAddress, sources.count, kinds.baseAddress,
-                                    0, UInt32(fragments.count), needle.baseAddress, needle.count, kind, 3, 1, materialized, nil)
+                                    0, UInt32(fragments.count), needle.baseAddress, needle.count, kind, 3, 1, materialized, nil, nil)
                             }
                         }
                     }

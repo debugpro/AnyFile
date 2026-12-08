@@ -7,8 +7,10 @@ protocol DeltaBatch: RandomAccessCollection where Index == Int, Element == Delta
     func entry(at index: Int) -> TreeEntry?
     func validPath(at index: Int) -> Bool
     func relativePathByteCount(at index: Int) -> Int
+    func verifiedLocalNodes(before: EntryTable, after: EntryTable) -> VerifiedLocalNodes?
 }
 extension DeltaBatch {
+    func verifiedLocalNodes(before: EntryTable, after: EntryTable) -> VerifiedLocalNodes? { nil }
     func fullPath(at index: Int, root: String) -> String {
         (root == "/" ? "/" : root + "/") + self[index].relativePath
     }

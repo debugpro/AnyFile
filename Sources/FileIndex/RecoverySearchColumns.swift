@@ -45,8 +45,3 @@ struct RecoverySearchColumns {
         return source.hasName(name, at: row) ? row : nil
     }
 }
-
-public struct SearchColumnReuseReport: Codable {
-    public var copiedRows = 0
-    public var normalizedRows = 0
-}
