@@ -13,7 +13,7 @@ enum CompactionPolicy {
         let bytes = deltas.reduce(0) { $0 + $1.bytes }
         if packsDeltas(manifest) {
             return bytes >= max(512 * 1024, manifest.segmentBytes / 8) ||
-                manifest.deltaTransactions >= DeltaPack.transactionLimit / 2
+                manifest.deltaTransactions >= DeltaPack.transactionLimit - 1024
         }
         // A single large edit can leave expensive owned pages and a long replay
         // tail. Do not wait for seven unrelated edits before rebasing it. The

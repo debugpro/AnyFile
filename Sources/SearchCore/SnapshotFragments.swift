@@ -100,7 +100,8 @@ extension IndexSnapshot {
         }
         var sources: [IndexSnapshot] = [], sourceSlots: [ObjectIdentifier: Int] = [:]
         var flattened: [UInt32] = [], seen = Set<UInt32>()
-        var originalBytes = 0, keyBytes = 0, retainedOwnedBytes = 0, liveOwnedBytes = 0
+        var upperOriginalBytes: UInt64 = 0, upperKeyBytes: UInt64 = 0
+        var retainedOwnedBytes = 0, liveOwnedBytes = 0
         var borrow = true
         flattened.reserveCapacity(addresses.count)
         for address in addresses {
@@ -109,25 +110,49 @@ extension IndexSnapshot {
                 throw SearchError.invalidRequest("Composite input row outside bounds")
             }
             let resolved = input[source].fragments?.resolve(row) ?? (source: input[source], row: row)
-            let original = resolved.source.nameByteCount(at: resolved.row)
-            let key = resolved.source.keyByteCount(at: resolved.row)
-            guard original <= Int(UInt32.max) - originalBytes, key <= Int(UInt32.max) - keyBytes else {
-                throw SearchError.capacityExceeded
+            if borrow {
+                if resolved.source.count > SnapshotFragments.rowLimit {
+                    borrow = false
+                } else {
+                    let identity = ObjectIdentifier(resolved.source), slot: Int
+                    if let existing = sourceSlots[identity] { slot = existing }
+                    else if sources.count < SnapshotFragments.sourceLimit {
+                        slot = sources.count; sourceSlots[identity] = slot; sources.append(resolved.source)
+                        retainedOwnedBytes += resolved.source.ownedSourceBytes
+                        // Bound total original/key bytes in O(1) per source instead of
+                        // reading 4,096 mapped originalOffsets + offsets rows per edit.
+                        upperOriginalBytes &+= UInt64(resolved.source.originalOffsets.last! - resolved.source.originalOffsets.first!)
+                        upperKeyBytes &+= UInt64(resolved.source.offsets.last! - resolved.source.offsets.first!)
+                    } else {
+                        borrow = false; slot = 0
+                    }
+                    if borrow {
+                        let physical = UInt32(slot) << 16 | UInt32(resolved.row)
+                        if seen.insert(physical).inserted {
+                            if !resolved.source.hasMappedNames {
+                                liveOwnedBytes += resolved.source.nameByteCount(at: resolved.row) +
+                                    resolved.source.keyByteCount(at: resolved.row) + 9
+                            }
+                            flattened.append(physical)
+                        } else { borrow = false }
+                    }
+                }
             }
-            originalBytes += original; keyBytes += key
-            guard borrow else { continue }
-            guard resolved.source.count <= SnapshotFragments.rowLimit else { borrow = false; continue }
-            let identity = ObjectIdentifier(resolved.source), slot: Int
-            if let existing = sourceSlots[identity] { slot = existing }
-            else {
-                guard sources.count < SnapshotFragments.sourceLimit else { borrow = false; continue }
-                slot = sources.count; sourceSlots[identity] = slot; sources.append(resolved.source)
-                retainedOwnedBytes += resolved.source.ownedSourceBytes
+        }
+        // Only run exact per-row byte overflow checks if the O(1) per-source upper
+        // bound exceeded UInt32.max or we fell out of the non-duplicate borrowed path.
+        if !borrow || upperOriginalBytes > UInt64(UInt32.max) || upperKeyBytes > UInt64(UInt32.max) {
+            var originalBytes = 0, keyBytes = 0
+            for address in addresses {
+                let source = Int(address >> 16), row = Int(address & 0xffff)
+                let resolved = input[source].fragments?.resolve(row) ?? (source: input[source], row: row)
+                let original = resolved.source.nameByteCount(at: resolved.row)
+                let key = resolved.source.keyByteCount(at: resolved.row)
+                guard original <= Int(UInt32.max) - originalBytes, key <= Int(UInt32.max) - keyBytes else {
+                    throw SearchError.capacityExceeded
+                }
+                originalBytes += original; keyBytes += key
             }
-            let physical = UInt32(slot) << 16 | UInt32(resolved.row)
-            guard seen.insert(physical).inserted else { borrow = false; continue }
-            if !resolved.source.hasMappedNames { liveOwnedBytes += original + key + 9 }
-            flattened.append(physical)
         }
         if borrow, !addresses.isEmpty, retainedOwnedBytes <= max(65_536, liveOwnedBytes * 2),
            sources.reduce(0, { $0 + $1.count }) <= max(4096, addresses.count * 4) {

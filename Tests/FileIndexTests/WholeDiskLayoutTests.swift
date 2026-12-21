@@ -31,4 +31,31 @@ final class WholeDiskLayoutTests: XCTestCase {
         XCTAssertNil(tree.entries[hidden.path])
         XCTAssertNil(tree.entries[hidden.appendingPathComponent("excluded.txt").path])
     }
+
+    func testInternalSystemHelperVolumesAreExcludedWhileKeepingDataAndUserVolumes() {
+        let excluded = WholeDiskLayout.exclusions
+        for helper in [
+            "/System/Volumes/Update",
+            "/System/Volumes/Update/mnt1",
+            "/System/Volumes/Update/SFR/mnt1",
+            "/System/Volumes/VM/swapfile0",
+            "/System/Volumes/Preboot",
+            "/System/Volumes/Recovery",
+            "/System/Volumes/BaseSystem",
+            "/System/Volumes/Hardware",
+            "/System/Volumes/iSCPreboot",
+            "/System/Volumes/xarts",
+            "/System/Volumes/FieldService",
+        ] {
+            XCTAssertTrue(excluded.contains(where: { inside(helper, $0) }), "expected \(helper) to be excluded")
+        }
+        // Data-only synthetic.conf targets, external /Volumes mounts, and CoreSimulator mounts remain searchable.
+        for retained in [
+            "/System/Volumes/Data/nix/store",
+            "/Volumes/ExternalSSD/project",
+            "/Library/Developer/CoreSimulator/Volumes/iOS_21E213",
+        ] {
+            XCTAssertFalse(excluded.contains(where: { inside(retained, $0) }), "expected \(retained) to remain searchable")
+        }
+    }
 }

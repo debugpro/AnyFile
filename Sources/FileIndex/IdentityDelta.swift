@@ -131,12 +131,24 @@ enum IdentityDelta {
         func entry(for ordinal: Int) -> TreeEntry? { ordinal < 0 ? nil : changes.entry(at: ordinal) }
         var plans = 0, headerEncodings = 0, payloads = 0, checksums = 0
         plans += 1
+        var oldLookup = oldIDs.entryTable.makePathLookup()
+        var newLookup = identities.entryTable.makePathLookup()
         var candidates: [(source: String, destination: String)] = []
         for index in changes.indices where changes.entry(at: index)?.metadata.isDirectory == true {
             let destination = changes.fullPath(at: index, root: previous.manifest.root)
-            guard let id = identities.identity(at: destination), let source = previous.path(for: id),
+            guard let newLocal = newLookup.localNode(at: destination),
+                  let stable = identities.stableID(atLocal: newLocal) else { continue }
+            // Newly allocated directories cannot exist in `previous`, and directories
+            // already bound at the exact same destination did not move. Checking these
+            // in O(1) avoids two 2M-row reverse binary searches per modified parent dir.
+            if stable >= oldIDs.nextID { continue }
+            if let oldLocal = oldLookup.localNode(at: destination),
+               oldIDs.stableID(atLocal: oldLocal) == stable { continue }
+            guard previous.entry(atPath: destination) == nil else { continue }
+            let id = StableEntryID(session: identities.session, value: stable)
+            guard let source = previous.path(for: id),
                   !recoveryPathEqual(source, destination), let deletion = edits[source], entry(for: deletion) == nil,
-                  previous.entry(atPath: destination) == nil, !inside(source, destination), !inside(destination, source) else { continue }
+                  !inside(source, destination), !inside(destination, source) else { continue }
             let parent = parentPath(destination)
             guard recoveryPathEqual(parent, previous.manifest.root) || previous.entry(atPath: parent)?.metadata.isDirectory == true else { continue }
             candidates.append((source, destination))
@@ -234,13 +246,15 @@ enum IdentityDelta {
         // Neither over-budget prefixes nor compressed moves bypass bad suffixes.
         try edits.forEachSorted { path, ordinal in
             if let entry = entry(for: ordinal) {
-                guard let node = try identities.diskNode(at: path, root: previous.manifest.root),
+                guard let local = newLookup.localNode(at: path),
+                      let node = try identities.upsertBinding(local: local, root: previous.manifest.root),
                       node.observation == entry.observation else { throw invalidIndex("unbound encoded identity upsert") }
                 if payload != nil {
                     append(.upsert(path: relative(path), stable: node.id, parent: node.parent, entry: entry), to: &payload!)
                 }
             } else {
-                guard let stable = oldIDs.identity(at: oldPath(path))?.value else { throw invalidIndex("unbound encoded identity deletion") }
+                guard let local = oldLookup.localNode(at: oldPath(path)),
+                      let stable = oldIDs.stableID(atLocal: local) else { throw invalidIndex("unbound encoded identity deletion") }
                 if payload != nil { append(.remove(path: relative(path), expected: stable), to: &payload!) }
             }
             validations += 1

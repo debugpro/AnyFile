@@ -30,7 +30,7 @@ final class BackgroundAgentDelegate: NSObject, NSApplicationDelegate {
                 let directory = URL(fileURLWithPath: configuration.directory)
                 let index = try ResidentIndex(store: PersistentIndexStore(directory: directory), root: configuration.root,
                     limit: configuration.limit, reconcileSeconds: configuration.root == "/" ? 3600 : 300,
-                    backgroundStartup: true)
+                    backgroundStartup: true, persistenceSeconds: 180)
                 defer { index.stop() }
                 let identity = LiveServiceIdentity(mode: "background", root: configuration.root,
                     generation: configuration.generation, build: configuration.build)

@@ -30,6 +30,7 @@ EverythingMacIndex/
 !/scripts/test-persistence-cli.py
 !/scripts/test-app-service.py
 !/scripts/test-background-agent.py
+!/scripts/monitor-index-io.py
 !/scripts/process-usage.c
 !/scripts/natural-sort-kernel-test.c
 

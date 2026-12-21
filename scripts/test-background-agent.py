@@ -105,7 +105,12 @@ with open(sys.argv[1], 'wb') as log:
                                 capture_output=True, text=True, timeout=10)
         assert result.returncode == 0, result.stderr
         agent_pid = int(result.stdout.strip())
-        first = wait_for(lambda: (s if (s := rpc(db)).get('status', {}).get('manifest') else None), 'initial ready')
+        # A provisional empty manifest can be searchable before initial scan
+        # completion. Establish the baseline after that first scan, otherwise
+        # its eventual completion looks like a GUI-induced rebuild.
+        first = wait_for(lambda: (s if (s := rpc(db)).get('status', {}).get('manifest')
+            and s['status'].get('fullScans', 0) >= 1
+            and not s['status'].get('reconciling', False) else None), 'initial scan complete')
         identity = first['service']
         assert identity['pid'] == agent_pid and identity['mode'] == 'background'
         assert uuid.UUID(identity['generation']) == uuid.UUID(initial_configuration['generation'])

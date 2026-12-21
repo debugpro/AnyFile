@@ -33,7 +33,8 @@ struct CoordinateDeltaBatch: DeltaBatch {
     var endIndex: Int { fallback?.count ?? references.count }
     var coordinateBytes: Int { fallback?.coordinateBytes ?? references.count * MemoryLayout<LocalNodePair>.stride }
 
-    init(from before: EntryTable, to after: EntryTable) throws {
+    init(from before: EntryTable, to after: EntryTable,
+         oldIdentities: EntryIdentities? = nil, newIdentities: EntryIdentities? = nil) throws {
         guard before.lineage == after.lineage, recoveryPathEqual(before.root, after.root) else {
             throw invalidIndex("coordinate delta requires the same local lineage and root")
         }
@@ -51,14 +52,19 @@ struct CoordinateDeltaBatch: DeltaBatch {
         }
         while let row = newCursor.next() {
             let old = oldLookup.localNode(at: row.path)
-            if old != UInt64(row.id) || !observedEqual(old.flatMap { before.entry(atNode: $0) },
+            let identityChanged: Bool
+            if let oldIdentities, let newIdentities, let old {
+                identityChanged = oldIdentities.stableID(atLocal: old) != newIdentities.stableID(atLocal: UInt64(row.id))
+            } else { identityChanged = false }
+            if old != UInt64(row.id) || identityChanged || !observedEqual(old.flatMap { before.entry(atNode: $0) },
                                                       after.entry(atNode: UInt64(row.id))) {
                 if let old, let path = before.pathUTF8(atNode: old), !recoveryPathEqual(path, row.path) {
                     // Canonical-equivalent paths can retain the old Set member's
                     // raw spelling. Keep the established full-path route when
                     // a changed row crosses that spelling boundary.
                     references = []
-                    fallback = Self.pathFallback(before: before, after: after)
+                    fallback = Self.pathFallback(before: before, after: after,
+                        oldIdentities: oldIdentities, newIdentities: newIdentities)
                     return
                 }
                 updated.append(try LocalNodePair(before: UInt32(old ?? 0), after: row.id))
@@ -124,13 +130,19 @@ struct CoordinateDeltaBatch: DeltaBatch {
         guard fallback == nil, before.sameStorageView(as: old), after.sameStorageView(as: new) else { return nil }
         return VerifiedLocalNodes(references: references, before: before, after: after)
     }
-    private static func pathFallback(before: EntryTable, after: EntryTable) -> ReferencedDeltaBatch {
+    private static func pathFallback(before: EntryTable, after: EntryTable,
+                                     oldIdentities: EntryIdentities? = nil,
+                                     newIdentities: EntryIdentities? = nil) -> ReferencedDeltaBatch {
         let touched = Set(before.keys).union(after.keys)
         var oldLookup = before.makePathLookup(), newLookup = after.makePathLookup()
         var changed: [String] = []
         for path in touched {
             let old = oldLookup.localNode(at: path), new = newLookup.localNode(at: path)
-            if old != new || !observedEqual(old.flatMap { before.entry(atNode: $0) },
+            let identityChanged: Bool
+            if let oldIdentities, let newIdentities, let old, let new {
+                identityChanged = oldIdentities.stableID(atLocal: old) != newIdentities.stableID(atLocal: new)
+            } else { identityChanged = false }
+            if old != new || identityChanged || !observedEqual(old.flatMap { before.entry(atNode: $0) },
                                             new.flatMap { after.entry(atNode: $0) }) { changed.append(path) }
         }
         changed.sort(by: recoveryPathPrecedes)

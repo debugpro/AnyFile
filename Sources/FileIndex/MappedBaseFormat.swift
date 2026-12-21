@@ -175,6 +175,15 @@ enum MappedBaseFormat {
         }
         guard hash.finalize().elementsEqual(bytes[digestRange]) else { throw invalidIndex("mapped base checksum mismatch") }
         let checksumAt = monotonicMilliseconds()
+        // Checksum validation scanned sequentially; switch random-access columns
+        // to MADV_RANDOM so cold incremental lookups do not pull extra decmpfs chunks.
+        // Leave keys, kinds, and originalBytes sequential for full-index search scans.
+        for kind in [Section.originalOffsets, .offsets, .parents, .childOffsets, .children,
+                     .positions, .metadata, .observations, .stableIDs, .identityRows,
+                     .unicodeParents, .blockedRecords] {
+            let index = Int(kind.rawValue) - 1
+            if index < rawColumns.count { rawColumns[index].adviseRandom() }
+        }
         func column(_ kind: Section) throws -> ImmutableColumn<UInt8> {
             rawColumns[Int(kind.rawValue) - 1]
         }

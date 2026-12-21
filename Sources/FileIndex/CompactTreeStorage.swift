@@ -77,6 +77,20 @@ struct CompactTreeStorage {
             let position = position(row)
             return position.present ? values[position.offset].present : hasBaseNode(row)
         }
+        /// Read only the parent coordinate without touching child/sibling columns.
+        /// Returns nil when the node has been deleted (nameLength == 0 && !present).
+        func parent(_ row: Int) -> UInt32? {
+            if dense {
+                let node = values[row]
+                return node.nameLength > 0 || node.present ? node.parent : nil
+            }
+            let position = position(row)
+            if position.present {
+                let node = values[position.offset]
+                return node.nameLength > 0 || node.present ? node.parent : nil
+            }
+            return base?.parent(number << 8 | UInt32(row))
+        }
         func borrowsPresentName(_ row: Int) -> Bool {
             let node: Node
             if dense { node = values[row] }
@@ -233,6 +247,18 @@ struct CompactTreeStorage {
         guard let base, Int(id) <= base.count else { return nil }
         return records.entry(id)
     }
+    func containsNode(_ id: UInt32) -> Bool {
+        guard id != 0 else { return false }
+        if let page = pages[id >> 8] { return page.nodes.isPresent(Int(id & 255)) }
+        return base.map { Int(id) <= $0.count } ?? false
+    }
+    /// Read only the parent coordinate of a live/placeholder node without faulting
+    /// the mapped child/sibling/position columns.
+    func parent(_ id: UInt32) -> UInt32? {
+        guard id != 0 else { return nil }
+        if let page = pages[id >> 8] { return page.nodes.parent(Int(id & 255)) }
+        return base?.parent(id)
+    }
     func recordPage(_ number: UInt32) -> EntryRecordPage? { records.page(number) }
     func name(_ id: UInt32) -> String {
         guard let page = pages[id >> 8] else { return base!.name(id) }
@@ -298,6 +324,34 @@ struct CompactTreeStorage {
         var current = parent == 0 ? rootChild : self[parent]?.firstChild ?? 0, result: [UInt32] = []
         while current != 0 { result.append(current); current = self[current]!.next }
         return result
+    }
+    /// Enumerate direct children using contiguous CSR columns on untouched mapped
+    /// base pages instead of reconstructing full `Node` structs.
+    func forEachChild(of parent: UInt32, _ body: (UInt32) -> Void) {
+        if parent != 0, pages[parent >> 8] == nil, let base, Int(parent) <= base.count {
+            base.forEachChild(of: parent) { child in
+                if pages[child >> 8] == nil || self.parent(child) == parent {
+                    body(child)
+                }
+            }
+            return
+        }
+        var current = parent == 0 ? rootChild : self[parent]?.firstChild ?? 0
+        while current != 0 {
+            body(current)
+            current = self[current]!.next
+        }
+    }
+    /// Traverse every present node in the subtree rooted at `root` (including
+    /// `root` itself if present), touching only integer hierarchy columns on
+    /// untouched base pages.
+    func forEachSubtreePresentNode(at root: UInt32, _ body: (UInt32) -> Void) {
+        guard root != 0 else { return }
+        var stack: [UInt32] = [root]
+        while let id = stack.popLast() {
+            if containsNode(id) { body(id) }
+            forEachChild(of: id) { stack.append($0) }
+        }
     }
     /// Two kinds of integer tasks: emit this node (name), or visit its children
     /// (name + "/"). Sorting both together matters: "foo.txt" precedes

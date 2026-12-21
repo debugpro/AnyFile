@@ -198,6 +198,17 @@ final class MappedTreeBase {
         let lower = offsets[Int(parent)], upper = offsets[Int(parent) + 1]
         return lower < upper ? children[Int(lower)] + 1 : 0
     }
+    func forEachChild(of parent: UInt32, _ body: (UInt32) -> Void) {
+        guard Int(parent) <= count else { return }
+        let lower = Int(offsets[Int(parent)]), upper = Int(offsets[Int(parent) + 1])
+        guard lower < upper else { return }
+        for index in lower..<upper { body(children[index] + 1) }
+    }
+    func parent(_ id: UInt32) -> UInt32? {
+        guard id > 0, Int(id) <= count else { return nil }
+        let value = parents[Int(id) - 1]
+        return value == .max ? 0 : value + 1
+    }
     func node(_ id: UInt32) -> CompactTreeStorage.Node? {
         guard id > 0, Int(id) <= count else { return nil }
         let row = Int(id) - 1, parent = parents[row] == .max ? 0 : parents[row] + 1

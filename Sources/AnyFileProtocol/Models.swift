@@ -243,6 +243,32 @@ public struct ResidentStatus: Codable {
     public var lastError: String?
     public var fullScans: Int = 0
     public var incrementalBatches: Int = 0
+    /// Runtime-only diagnostics; these fields are never saved in the index.
+    public var memoryPublications: UInt64? = nil
+    public var durablePublications: UInt64? = nil
+    /// Encoded index payload, excluding SQLite/filesystem write amplification.
+    public var indexPayloadBytesWritten: UInt64? = nil
+    public var incrementalInspectedEntries: UInt64? = nil
+    public var pendingPersistence: Bool? = nil
+    public var fullScanAttempts: UInt64? = nil
+    public var fullScanReasons: [String: UInt64]? = nil
+    public var lastFullScanReason: String? = nil
+    public var scopedVolumeRepairs: UInt64? = nil
+    public var ignoredTopologyEvents: UInt64? = nil
+    /// Bounded runtime diagnostics. Paths are local-only and never persisted.
+    public var lastRepairScopes: [String]? = nil
+    public var inspectedByDirectory: [String: UInt64]? = nil
+    public var otherInspectedEntries: UInt64? = nil
+    public var payloadBytesByWriteMode: [String: UInt64]? = nil
+    public var staticReadOnlyScopes: [String]? = nil
+    public var readOnlyPeriodicSkips: UInt64? = nil
+    public var periodicRepairBatches: UInt64? = nil
+    public var lastRootValidationFailure: String? = nil
+    public var storageReclamationPasses: UInt64? = nil
+    /// Bounded runtime records, never part of the durable index schema.
+    public var repairEvents: [[String: String]]? = nil
+    /// Process I/O observed during each phase; concurrent workers may overlap.
+    public var phaseIO: [String: [String: UInt64]]? = nil
     public var lastInspectedEntries: Int = 0
     public var lastUpdateMs: Double = 0
     public var pendingPaths: Int = 0

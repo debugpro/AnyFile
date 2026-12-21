@@ -6,6 +6,8 @@ import CryptoKit
 
 final class ManifestDatabase {
     private var handle: OpaquePointer?
+    private var cachedUserVersion: Int?
+    private var identityNodesKnownEmpty = false
     init(path: String, writable: Bool) throws {
         var info = stat()
         if lstat(path, &info) == 0 && info.st_mode & S_IFMT != S_IFREG {
@@ -32,8 +34,8 @@ final class ManifestDatabase {
                     // with its checkpoint. Invalid legacy recovery can still be rebuilt.
                     if version != 3 {
                         try createIdentityNodes()
-                        try execute("PRAGMA user_version=\(max(version, 5))")
-                    }
+                        try setUserVersion(max(version, 5))
+                    } else { cachedUserVersion = version }
                     if version == 6 { try createDeltaJournal() }
                     try execute("COMMIT")
                 } catch { try? execute("ROLLBACK"); throw error }
@@ -54,7 +56,21 @@ final class ManifestDatabase {
         return statement
     }
     func execute(_ sql: String) throws {
+        if sql == "ROLLBACK" {
+            cachedUserVersion = nil
+            identityNodesKnownEmpty = false
+        }
         guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else { throw databaseError() }
+    }
+    private func userVersion() throws -> Int {
+        if let cachedUserVersion { return cachedUserVersion }
+        let version = try scalarInt("PRAGMA user_version")
+        cachedUserVersion = version
+        return version
+    }
+    private func setUserVersion(_ version: Int) throws {
+        try execute("PRAGMA user_version=\(version)")
+        cachedUserVersion = version
     }
     func scalarInt(_ sql: String) throws -> Int {
         let statement = try prepare(sql); defer { sqlite3_finalize(statement) }
@@ -111,7 +127,7 @@ final class ManifestDatabase {
     }
     func replace(_ manifest: IndexManifest) throws {
         let data: Data
-        if try scalarInt("PRAGMA user_version") >= 6 {
+        if try userVersion() >= 6 {
             let encoder = PropertyListEncoder(); encoder.outputFormat = .binary
             data = try encoder.encode(manifest)
         } else { data = try JSONEncoder().encode(manifest) }
@@ -136,8 +152,8 @@ extension ManifestDatabase {
               bytes.count == reference.bytes, (40...65_536).contains(bytes.count) else {
             throw invalidIndex("invalid journal transaction")
         }
-        if try scalarInt("PRAGMA user_version") < 6 {
-            try createDeltaJournal(); try execute("PRAGMA user_version=6")
+        if try userVersion() < 6 {
+            try createDeltaJournal(); try setUserVersion(6)
         }
         let statement = try prepare("INSERT INTO delta_journal(file,payload) VALUES(?,?)")
         defer { sqlite3_finalize(statement) }
@@ -158,7 +174,7 @@ extension ManifestDatabase {
     /// Requires the exclusive reader lease, just like unlinking obsolete files.
     /// A reader paused after manifest capture must retain its older journal rows.
     func pruneJournal(keeping active: Set<String>) throws -> (rows: Int, bytes: Int) {
-        guard try scalarInt("PRAGMA user_version") >= 6 else { return (0, 0) }
+        guard try userVersion() >= 6 else { return (0, 0) }
         let select = try prepare("SELECT file,length(payload) FROM delta_journal LIMIT 16384")
         var obsolete: [String] = [], bytes = 0
         do {
@@ -375,19 +391,36 @@ extension ManifestDatabase {
     }
     /// Must execute inside the same transaction, BEFORE manifest replacement.
     func replaceRecovery(_ update: RecoveryUpdate?, storeIdentities: Bool = true) throws {
-        if try scalarInt("PRAGMA user_version") == 3 {
+        if try userVersion() == 3 {
             let legacy = storeIdentities && update != nil && update?.replaceAll == false ? try recovery() : nil
             try createIdentityNodes()
             try execute("DELETE FROM identity_nodes")
-            if let (state, records) = legacy { try writeNodes(IdentityNode.migrate(records, state: state)) }
+            identityNodesKnownEmpty = true
+            if let (state, records) = legacy {
+                try writeNodes(IdentityNode.migrate(records, state: state))
+                identityNodesKnownEmpty = false
+            }
             try execute("DROP TABLE entry_identity")
-            try execute("PRAGMA user_version=5")
+            try setUserVersion(5)
         }
         guard let update else {
-            try execute("DELETE FROM recovery_state"); try execute("DELETE FROM identity_nodes"); return
+            try execute("DELETE FROM recovery_state")
+            if !identityNodesKnownEmpty {
+                try execute("DELETE FROM identity_nodes")
+                identityNodesKnownEmpty = true
+            }
+            return
         }
-        if update.replaceAll || !storeIdentities { try execute("DELETE FROM identity_nodes") }
-        if storeIdentities { try writeMutations(update.forEachMutation) }
+        if update.replaceAll || !storeIdentities {
+            if !identityNodesKnownEmpty {
+                try execute("DELETE FROM identity_nodes")
+                identityNodesKnownEmpty = true
+            }
+        }
+        if storeIdentities {
+            identityNodesKnownEmpty = false
+            try writeMutations(update.forEachMutation)
+        }
         let head = try prepare("INSERT INTO recovery_state(id,payload) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload")
         defer { sqlite3_finalize(head) }
         try bind(protectedPayload(update.state), to: head, at: 1)

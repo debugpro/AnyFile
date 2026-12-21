@@ -147,3 +147,15 @@ cleanup:
     close(fd);
     return status;
 }
+
+/* Process counters include concurrent workers and delayed kernel accounting. */
+#include <libproc.h>
+#include <sys/resource.h>
+int af_process_disk_io(uint64_t output[2]) {
+    struct rusage_info_v4 usage = {0};
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&usage) != 0)
+        return errno ? errno : EIO;
+    output[0] = usage.ri_diskio_bytesread;
+    output[1] = usage.ri_diskio_byteswritten;
+    return 0;
+}

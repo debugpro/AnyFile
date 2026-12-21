@@ -72,18 +72,27 @@ extension DeltaSegment {
         ReferencedDeltaBatch(sortedFullPaths: paths.sorted(by: recoveryPathPrecedes), entries: tree.entries)
     }
     static func reconciliationBatch(from old: IncrementalTree, to new: IncrementalTree,
-                                    touching paths: Set<String>) -> ReferencedDeltaBatch {
+                                    touching paths: Set<String>,
+                                    oldIdentities: EntryIdentities? = nil,
+                                    newIdentities: EntryIdentities? = nil) -> ReferencedDeltaBatch {
         // Filter directly to the sort buffer: no intermediate Set<String>, nor
         // a sorted array of full TreeEntry records. Retain recycled-coordinate
-        // changes even when metadata and observations are otherwise identical.
+        // and rebound-identity changes even when metadata/observations match.
         var oldLookup = old.entries.makePathLookup(), newLookup = new.entries.makePathLookup()
+        // Sort before PathLookup so adjacent siblings share cached ancestor walks
+        // instead of re-descending from "/" in random Set hash order.
+        let ordered = paths.sorted(by: recoveryPathPrecedes)
         var changed: [String] = []
-        for path in paths {
+        changed.reserveCapacity(ordered.count)
+        for path in ordered {
             let before = oldLookup.localNode(at: path), after = newLookup.localNode(at: path)
-            if before != after || !observedEqual(before.flatMap { old.entries.entry(atNode: $0) },
+            let identityChanged: Bool
+            if let oldIdentities, let newIdentities, let before, let after {
+                identityChanged = oldIdentities.stableID(atLocal: before) != newIdentities.stableID(atLocal: after)
+            } else { identityChanged = false }
+            if before != after || identityChanged || !observedEqual(before.flatMap { old.entries.entry(atNode: $0) },
                 after.flatMap { new.entries.entry(atNode: $0) }) { changed.append(path) }
         }
-        changed.sort(by: recoveryPathPrecedes)
         return ReferencedDeltaBatch(sortedFullPaths: changed, entries: new.entries)
     }
 }

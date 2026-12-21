@@ -35,6 +35,20 @@ struct EntryTable: Sequence, Equatable {
     func forEachPresentNode(_ body: (UInt32) throws -> Void) rethrows {
         try nodes.forEachPresentNode(body)
     }
+    func forEachSubtreePresentNode(at root: UInt32, _ body: (UInt32) -> Void) {
+        nodes.forEachSubtreePresentNode(at: root, body)
+    }
+    func subtreePresentCount(at root: UInt32) -> Int {
+        var total = 0
+        nodes.forEachSubtreePresentNode(at: root) { _ in total += 1 }
+        return total
+    }
+    func directChildNodes(of parent: UInt32) -> [UInt32] {
+        var result: [UInt32] = []
+        nodes.forEachChild(of: parent) { if nodes.containsNode($0) { result.append($0) } }
+        return result
+    }
+    func name(atNode id: UInt32) -> String { nodes.name(id) }
     /// Reconciliation already knows the parent coordinate; unchanged records keep
     /// their mapped backing and do not copy metadata/name/adjacency pages.
     mutating func reconcile(name: String, entry: TreeEntry, parent: UInt32) -> (id: UInt32, changed: Bool) {
@@ -81,7 +95,7 @@ struct EntryTable: Sequence, Equatable {
         return parent
     }
     func localNode(at path: String) -> UInt64? {
-        guard let id = identifier(path), nodes[id]?.present == true else { return nil }
+        guard let id = identifier(path), nodes.containsNode(id) else { return nil }
         return UInt64(id)
     }
     /// A lookup cursor pins one immutable tree generation and remembers only the
@@ -105,33 +119,66 @@ struct EntryTable: Sequence, Equatable {
                 guard let child = table.nodes.find(name: part, parent: parent) else { return nil }
                 prefix.append(part); coordinates.append(child); parent = child
             }
-            guard table.nodes[parent]?.present == true else { return nil }
+            guard table.nodes.containsNode(parent) else { return nil }
+            return UInt64(parent)
+        }
+    }
+    /// A table-free lookup cursor for mutating loops: avoids retaining a copy of
+    /// `EntryTable` so in-place `setEntry`/`subscript` mutations stay COW-free.
+    struct PathCursor {
+        private var prefix: [String] = []
+        private var coordinates: [UInt32] = [0]
+
+        mutating func invalidate() {
+            prefix.removeAll(keepingCapacity: true)
+            coordinates.removeAll(keepingCapacity: true)
+            coordinates.append(0)
+        }
+
+        mutating func localNode(at path: String, in table: EntryTable) -> UInt64? {
+            guard let parts = table.components(path) else { return nil }
+            var shared = 0
+            while shared < Swift.min(parts.count, prefix.count), parts[shared] == prefix[shared] { shared += 1 }
+            prefix.removeSubrange(shared..<prefix.count)
+            coordinates.removeSubrange((shared + 1)..<coordinates.count)
+            var parent = coordinates[shared]
+            for part in parts.dropFirst(shared) {
+                guard let child = table.nodes.find(name: part, parent: parent) else { return nil }
+                prefix.append(part); coordinates.append(child); parent = child
+            }
+            guard table.nodes.containsNode(parent) else { return nil }
             return UInt64(parent)
         }
     }
     func makePathLookup() -> PathLookup { PathLookup(self) }
     func containsNode(_ id: UInt64) -> Bool {
         guard let local = UInt32(exactly: id) else { return false }
-        return nodes[local]?.present == true
+        return nodes.containsNode(local)
     }
     func recordPage(_ number: UInt32) -> EntryRecordPage? { nodes.recordPage(number) }
     func entry(atNode id: UInt64) -> TreeEntry? {
         guard let local = UInt32(exactly: id) else { return nil }
         return nodes.entry(at: local)
     }
-    func edge(atNode id: UInt64) -> (parent: UInt64, name: String)? {
-        guard let local = UInt32(exactly: id), let node = nodes[local] else { return nil }
-        return (UInt64(node.parent), nodes.name(local))
+    /// Update an already-resolved existing node in O(1) without repeating a
+    /// root-to-leaf path traversal via `ensure(_:)`.
+    mutating func setEntry(_ entry: TreeEntry, atNode id: UInt32) {
+        precondition(id != 0, "search root is not a result entry")
+        nodes.setEntry(entry, at: id)
     }
-    func parentNode(at id: UInt32) -> UInt32? { nodes[id]?.parent }
+    func edge(atNode id: UInt64) -> (parent: UInt64, name: String)? {
+        guard let local = UInt32(exactly: id), let parent = nodes.parent(local) else { return nil }
+        return (UInt64(parent), nodes.name(local))
+    }
+    func parentNode(at id: UInt32) -> UInt32? { nodes.parent(id) }
     /// Full paths are temporary values at API boundaries, including selection resolution.
     func path(atNode id: UInt64) -> String? {
         if id == 0 { return root }
         guard var current = UInt32(exactly: id) else { return nil }
         var names: [String] = []
         while current != 0 {
-            guard let node = nodes[current] else { return nil }
-            names.append(nodes.name(current)); current = node.parent
+            guard let parent = nodes.parent(current) else { return nil }
+            names.append(nodes.name(current)); current = parent
         }
         return (root == "/" ? "" : root) + "/" + names.reversed().joined(separator: "/")
     }
@@ -144,12 +191,12 @@ struct EntryTable: Sequence, Equatable {
         let rootCount = root == "/" ? 0 : root.utf8.count
         var capacity = rootCount
         while current != 0 {
-            guard chain.count < coordinateLimit, let node = nodes[current] else { return nil }
+            guard chain.count < coordinateLimit, let parent = nodes.parent(current) else { return nil }
             let length = nodes.withNameUTF8(current) { $0.count }
             let (withName, nameOverflow) = capacity.addingReportingOverflow(length)
             let (withSlash, slashOverflow) = withName.addingReportingOverflow(1)
             guard !nameOverflow, !slashOverflow else { return nil }
-            capacity = withSlash; chain.append(current); current = node.parent
+            capacity = withSlash; chain.append(current); current = parent
         }
         var prefix = root
         return String(unsafeUninitializedCapacity: capacity) { output in
@@ -241,15 +288,20 @@ struct EntryTable: Sequence, Equatable {
     /// O(depth); traversing its parent coordinates no longer reparses O(depth²)
     /// bytes or repeats common ancestors for every changed sibling.
     func validateParents(of path: String, validated: inout Set<UInt32>) throws {
-        guard let id = identifier(path), nodes[id]?.present == true else {
+        var lookup = makePathLookup()
+        try validateParents(of: path, lookup: &lookup, validated: &validated)
+    }
+    func validateParents(of path: String, lookup: inout PathLookup, validated: inout Set<UInt32>) throws {
+        guard let raw = lookup.localNode(at: path), let id = UInt32(exactly: raw), nodes.containsNode(id),
+              var parent = nodes.parent(id) else {
             throw invalidIndex("paged change has a missing entry")
         }
-        var parent = nodes[id]!.parent
         while parent != 0 && !validated.contains(parent) {
-            guard let node = nodes[parent], nodes.entry(at: parent)?.metadata.isDirectory == true else {
+            guard nodes.containsNode(parent), nodes.entry(at: parent)?.metadata.isDirectory == true,
+                  let next = nodes.parent(parent) else {
                 throw invalidIndex("paged change has a missing parent")
             }
-            validated.insert(parent); parent = node.parent
+            validated.insert(parent); parent = next
         }
     }
     /// Update only after the observation validates; COW keeps existing tree views intact.

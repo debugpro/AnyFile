@@ -85,6 +85,114 @@ final class VolumeRecoveryTests: XCTestCase {
                 rebuiltRows: scan.search.count, rebuiltSearchRows: scan.search.count), identities: identities)
     }
 
+    func testIdenticalPhysicalStreamsGroupAliasesButSeparateRootsAndJournals() throws {
+        let original = try VolumeEventScope.capture(root: root.path, storage: store.directory.path)
+        let primary = try XCTUnwrap(original.volumes.first { $0.binding != nil })
+        let b = primary.binding!
+        func alias(_ suffix: String, relative: String, journal: String) -> VolumeEventScope.Volume {
+            let path = root.path + suffix
+            let binding = RootBinding(root: path, device: b.device, volumeUUID: b.volumeUUID,
+                journalUUID: journal, mount: path, relativeRoot: relative, object: b.object)
+            return VolumeEventScope.Volume(mount: path, filesystem: primary.filesystem, device: b.device,
+                flags: primary.flags, volumeUUID: b.volumeUUID, journalUUID: journal, object: b.object, binding: binding)
+        }
+        let same = alias("/alias", relative: b.relativeRoot, journal: b.journalUUID)
+        let nested = alias("/nested", relative: b.relativeRoot + "/child", journal: b.journalUUID)
+        let replaced = alias("/replaced", relative: b.relativeRoot, journal: "new-journal")
+        let groups = VolumeFileEvents.streamGroups(replacing(original, volumes: [primary, same, nested, replaced]))
+        XCTAssertEqual(groups.map { $0.map(\.key) }, [[primary.key, same.key], [nested.key], [replaced.key]])
+    }
+
+    func testOneNativeStreamDeliversEachAliasMappingAndCursor() throws {
+        let binding = try RootBinding.capture(root.path)
+        let alias = RootBinding(root: root.path + "-alias", device: binding.device, volumeUUID: binding.volumeUUID,
+            journalUUID: binding.journalUUID, mount: binding.mount, relativeRoot: binding.relativeRoot, object: binding.object)
+        let lock = NSLock(); var captured: [FileEvent] = []
+        let stream = try FileEvents(binding: binding, since: 0, volumeKey: "primary", aliases: [(alias, "alias")]) { batch in
+            lock.lock(); captured += batch; lock.unlock()
+        }
+        defer { stream.stop() }
+        try put("aliased.txt")
+        let deadline = Date().addingTimeInterval(5)
+        var result: [FileEvent] = []
+        repeat {
+            stream.flushPendingEvents()
+            lock.lock(); result = captured.filter { $0.path.hasSuffix("/aliased.txt") }; lock.unlock()
+            if Set(result.compactMap(\.volumeKey)).count == 2 { break }
+            Thread.sleep(forTimeInterval: 0.03)
+        } while Date() < deadline
+        XCTAssertTrue(result.contains { $0.volumeKey == "primary" && $0.path == root.path + "/aliased.txt" })
+        XCTAssertTrue(result.contains { $0.volumeKey == "alias" && $0.path == alias.root + "/aliased.txt" })
+        XCTAssertEqual(Set(result.filter { $0.volumeKey == "primary" }.map(\.id)), Set(result.filter { $0.volumeKey == "alias" }.map(\.id)))
+    }
+
+    func testMountTransitionKeepsRetainedCursorsAndRepairsOnlyChangedMounts() throws {
+        let original = try VolumeEventScope.capture(root: root.path, storage: store.directory.path)
+        let primary = try XCTUnwrap(original.volumes.first { $0.binding != nil })
+        let external = replacing(primary, mount: root.path + "/external", device: primary.device + 1,
+                                 uuid: "fixture-external", journal: "fixture-journal")
+        let old = replacing(original, volumes: [primary])
+        let next = replacing(old, volumes: [primary, external])
+        let saved = VolumeEventCheckpoint(scope: old, cursors: [primary.key: 10])
+        let plan = try XCTUnwrap(saved.transitioning(to: next,
+            boundaries: [primary.key: 100, external.key: 200], ceilings: [primary.key: 300, external.key: 300]))
+        XCTAssertEqual(plan.paths, [external.mount])
+        XCTAssertEqual(plan.checkpoint.cursors, [primary.key: 10, external.key: 200])
+        let removed = try XCTUnwrap(plan.checkpoint.transitioning(to: old,
+            boundaries: [primary.key: 250], ceilings: [primary.key: 300]))
+        XCTAssertEqual(removed.paths, [external.mount])
+        XCTAssertEqual(removed.checkpoint.cursors, [primary.key: 10])
+        let changed = replacing(external, journal: "replacement-journal")
+        let replaced = replacing(old, volumes: [primary, changed])
+        let replacement = try XCTUnwrap(plan.checkpoint.transitioning(to: replaced,
+            boundaries: [primary.key: 250, changed.key: 270], ceilings: [primary.key: 300, changed.key: 300]))
+        XCTAssertEqual(replacement.paths, [external.mount])
+        XCTAssertEqual(replacement.checkpoint.cursors[changed.key], 270)
+        XCTAssertEqual(replacement.checkpoint.cursors[primary.key], 10)
+    }
+
+    func testDataVolumeJournalResetFallsBackToReferenceReconciliationInsteadOfScopedFirmlinkRepair() throws {
+        let original = try VolumeEventScope.capture(root: root.path, storage: store.directory.path)
+        let primary = try XCTUnwrap(original.volumes.first { $0.binding != nil })
+        let aliases = [(physical: "/System/Volumes/Data/Users", logical: "/Users"),
+                       (physical: "/System/Volumes/Data/Library", logical: "/Library")]
+        let data = replacing(primary, mount: "/System/Volumes/Data", journal: "journal-before-reset")
+        let external = replacing(primary, mount: "/Volumes/External", device: primary.device + 1,
+                                 uuid: "fixture-external", journal: "external-journal")
+        func scope(_ volumes: [VolumeEventScope.Volume]) -> VolumeEventScope {
+            VolumeEventScope(root: "/", storage: store.directory.path, exclusions: [store.directory.path],
+                             volumes: volumes, rescanPaths: [])
+        }
+        let before = scope([data])
+        // fseventsd destroyed the Data journal: same mount, new journal UUID. Its firmlinks
+        // would all be re-read through the synchronous refresh path; require a full
+        // (reference + preserved-subtree) reconciliation instead.
+        let afterReset = scope([replacing(data, journal: "journal-after-reset")])
+        XCTAssertNil(before.repairPaths(to: afterReset, aliases: aliases))
+        // An unrelated external volume still gets a cheap, scoped repair.
+        let withExternal = scope([data, external])
+        XCTAssertEqual(before.repairPaths(to: withExternal, aliases: aliases), ["/Volumes/External"])
+    }
+
+    func testMountTransitionFallsBackForRootChangesAndInvalidHistory() throws {
+        let original = try VolumeEventScope.capture(root: root.path, storage: store.directory.path)
+        let primary = try XCTUnwrap(original.volumes.first { $0.binding != nil })
+        let old = replacing(original, volumes: [primary])
+        let saved = VolumeEventCheckpoint(scope: old, cursors: [primary.key: 10])
+        let changedRoot = replacing(old, volumes: [replacing(primary, journal: "replaced-root-journal")])
+        XCTAssertNil(old.repairPaths(to: changedRoot))
+        XCTAssertNil(old.repairPaths(to: replacing(old, exclusions: old.exclusions + ["/new-exclusion"])))
+        let external = replacing(primary, mount: root.path + "/external", device: primary.device + 1,
+                                 uuid: "fixture-external", journal: "fixture-journal")
+        let next = replacing(old, volumes: [primary, external])
+        for invalid: UInt64 in [0, .max, 400] {
+            XCTAssertNil(saved.transitioning(to: next, boundaries: [primary.key: 100, external.key: invalid],
+                ceilings: [primary.key: 300, external.key: 300]))
+        }
+        XCTAssertNil(VolumeEventCheckpoint(scope: old, cursors: [:]).transitioning(to: next,
+            boundaries: [primary.key: 100, external.key: 200], ceilings: [primary.key: 300, external.key: 300]))
+    }
+
     private func mappedSeed(checkpoint: VolumeEventCheckpoint) throws -> PagedFileIndexSnapshot {
         do { _ = try seed(IndexWriter(directory: store.directory), checkpoint: checkpoint) }
         // Let the production restore/migration path bind mapped publication
@@ -528,4 +636,16 @@ final class VolumeRecoveryTests: XCTestCase {
         XCTAssertTrue(repaired.status().recovery.contains("volume/journal/device/configuration changed"))
         XCTAssertNil(repaired.status().lastError)
     }
+    func testSameInventoryRemountRepairKeepsExistingJournalCursors() throws {
+        let scope = try VolumeEventScope.capture(root: root.path, storage: store.directory.path)
+        let cursors = Dictionary(uniqueKeysWithValues: scope.volumes.compactMap { $0.binding == nil ? nil : ($0.key, UInt64(10)) })
+        let saved = VolumeEventCheckpoint(scope: scope, cursors: cursors)
+        let boundaries = cursors.mapValues { _ in UInt64(100) }, ceilings = cursors.mapValues { _ in UInt64(200) }
+        let mount = root.path + "/readonly-image"
+        let plan = try XCTUnwrap(saved.transitioning(to: scope, boundaries: boundaries, additionalRepairs: [mount], ceilings: ceilings))
+        XCTAssertEqual(plan.paths, [mount]); XCTAssertEqual(plan.checkpoint.cursors, cursors)
+        XCTAssertNil(saved.transitioning(to: scope, boundaries: boundaries, additionalRepairs: [root.path], ceilings: ceilings))
+        XCTAssertNil(saved.transitioning(to: scope, boundaries: boundaries, additionalRepairs: ["/outside"], ceilings: ceilings))
+    }
+
 }

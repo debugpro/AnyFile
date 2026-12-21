@@ -2,6 +2,8 @@
 #define ANYFILE_FILESYSTEM_SUPPORT_H
 #include <stdint.h>
 
+int af_process_disk_io(uint64_t output[2]);
+
 typedef struct AFCompressionControl AFCompressionControl;
 AFCompressionControl *af_compression_control_create(void);
 void af_compression_control_destroy(AFCompressionControl *control);

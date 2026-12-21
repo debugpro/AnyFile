@@ -213,6 +213,23 @@ struct EntryIdentities {
         }
         return IdentityNode(id: stable, parent: parent, name: edge.name, observation: entry.observation)
     }
+    /// Lightweight binding metadata for IdentityDelta upserts: avoids reading
+    /// originalBytes (name) when the caller already has the canonical path.
+    func upsertBinding(local: UInt64, root: String) throws -> (id: UInt64, parent: UInt64, observation: EntryObservation?)? {
+        guard let coordinate = UInt32(exactly: local),
+              let stable = bindingStable(atLocal: local),
+              let parentLocal = entries.parentNode(at: coordinate),
+              let entry = entries.entry(atNode: local) else { return nil }
+        let parent: UInt64
+        if let id = bindingStable(atLocal: UInt64(parentLocal)) { parent = id }
+        else {
+            guard parentLocal == 0 || entries.path(atNode: UInt64(parentLocal)).map({ recoveryPathEqual($0, root) }) == true else {
+                throw invalidIndex("missing identity parent")
+            }
+            parent = 0
+        }
+        return (stable, parent, entry.observation)
+    }
     func diskNodes(root: String) throws -> [IdentityNode] {
         var result: [IdentityNode] = []; result.reserveCapacity(entries.count)
         try forEachDiskNode(root: root) { result.append($0) }
@@ -268,7 +285,8 @@ struct EntryIdentities {
         return identity(atLocal: parent, lineage: lineage)
     }
     func path(for identity: StableEntryID) -> String? {
-        guard contains(identity), let local = bindingLocal(forStable: identity.value) else { return nil }
+        guard identity.session == session, let local = bindingLocal(forStable: identity.value),
+              bindingStable(atLocal: local) == identity.value, entries.containsNode(local) else { return nil }
         return entries.path(atNode: local)
     }
     func contains(_ identity: StableEntryID) -> Bool {
@@ -452,7 +470,7 @@ struct EntryIdentities {
             for row in changes.indices where assigned[row] != 0 {
                 let stable = assigned[row], local = UInt64(verified.after(at: row))
                 guard local != 0 else { throw invalidIndex("missing updated identity path") }
-                if result.bindingStable(atLocal: local) == stable && result.bindingLocal(forStable: stable) == local { continue }
+                if result.bindings.matches(local: UInt32(local), stable: stable) { continue }
                 try result.bind(local: local, stable: stable)
             }
         } else if result.entries.lineage == entries.lineage {
@@ -469,7 +487,7 @@ struct EntryIdentities {
             for (row, (path, _)) in updates.enumerated() where assigned[row] != 0 {
                 let stable = assigned[row]
                 guard let local = newLookup.localNode(at: path) else { throw invalidIndex("missing updated identity path") }
-                if result.bindingStable(atLocal: local) == stable && result.bindingLocal(forStable: stable) == local { continue }
+                if result.bindings.matches(local: UInt32(local), stable: stable) { continue }
                 try result.bind(local: local, stable: stable)
             }
         } else {

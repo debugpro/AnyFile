@@ -125,6 +125,19 @@ final class DeltaJournalTests: XCTestCase {
         XCTAssertEqual(try oldSnapshot.query(SearchRequest(literal: "docx", topK: 0)).totalCount, 60_000)
     }
 
+    func testAppendingJournalRowsSkipsCollectionUntilReferencesAreRetired() throws {
+        let writer = try IndexWriter(directory: directory), initial = try seed(writer)
+        var current = try XCTUnwrap(initial.mappedSnapshot), tree = initial.tree
+        let passes = writer.reclamationPasses
+        for size in 1...31 { current = try edit(writer, current, tree: &tree, size: UInt64(size)) }
+        XCTAssertEqual(writer.reclamationPasses, passes)
+        XCTAssertEqual(try database(directory).scalarInt("SELECT count(*) FROM delta_journal"), 31)
+        current = try edit(writer, current, tree: &tree, size: 32)
+        XCTAssertGreaterThan(writer.reclamationPasses, passes)
+        XCTAssertEqual(try database(directory).scalarInt("SELECT count(*) FROM delta_journal"), 0)
+        XCTAssertEqual(try PersistentIndexStore(directory: directory).loadTree().manifest.token, current.manifest.token)
+    }
+
     func testMissingAndCorruptJournalPayloadsAreRejected() throws {
         let writer = try IndexWriter(directory: directory), initial = try seed(writer)
         var tree = initial.tree
@@ -214,4 +227,23 @@ final class DeltaJournalTests: XCTestCase {
         try db.execute("UPDATE current_index SET manifest=X'\(json)'")
         XCTAssertEqual(try db.current()?.token, original.token)
     }
+    func testSixtySecondCommitsDoNotForceThirtyMinuteCollection() throws {
+        var now: Double = 1000
+        let writer = try IndexWriter(directory: directory, reclamationNow: { now }), initial = try seed(writer)
+        var current = try XCTUnwrap(initial.mappedSnapshot), tree = initial.tree
+        let passes = writer.reclamationPasses
+        now += 60_001
+        current = try edit(writer, current, tree: &tree, size: 1)
+        XCTAssertEqual(writer.reclamationPasses, passes)
+        // Must not collide right before the >=32-minute 32-commit deltaPack cycle.
+        now += 1_800_001
+        current = try edit(writer, current, tree: &tree, size: 2)
+        XCTAssertEqual(writer.reclamationPasses, passes)
+        // Still falls back to a periodic reclamation pass after 60 minutes.
+        now += 1_800_001
+        current = try edit(writer, current, tree: &tree, size: 3)
+        XCTAssertGreaterThan(writer.reclamationPasses, passes)
+        XCTAssertEqual(try PersistentIndexStore(directory: directory).loadTree().manifest.token, current.manifest.token)
+    }
+
 }

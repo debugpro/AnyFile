@@ -373,8 +373,13 @@ final class IndexWriter {
     private let database: ManifestDatabase
     private(set) var lastWrite: StorageWriteReport?
     private(set) var lastUsedDirectTreeSource = false
+    private var reclaimedActiveFiles: Set<String>?
+    private var lastReclamationAt: Double = 0
+    private let reclamationNow: () -> Double
+    private(set) var reclamationPasses = 0
     var deltaPackBoundary: SnapshotToken?
-    init(directory: URL) throws {
+    init(directory: URL, reclamationNow: @escaping () -> Double = monotonicMilliseconds) throws {
+        self.reclamationNow = reclamationNow
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard let resolved = realpath(directory.path, nil) else { throw posixError("Resolve index directory") }
         defer { free(resolved) }
@@ -525,7 +530,7 @@ final class IndexWriter {
     /// Disk compaction streams existing pages without a flattened snapshot.
     func commitPaged(previous: PagedFileIndexSnapshot, replacement: IncrementalTree, changes: some DeltaBatch,
                      token: SnapshotToken, startedAt: Date = Date(),
-                     position: RecoveryPosition? = nil,
+                     position: RecoveryPosition? = nil, prepared: PagedFileIndexSnapshot? = nil,
                      checkpoint: (CommitPoint) throws -> Void = { _ in }) throws -> PagedFileIndexSnapshot {
         lastUsedDirectTreeSource = false
         guard let current = try database.current(), current.token == previous.manifest.token,
@@ -548,6 +553,7 @@ final class IndexWriter {
             var changed = Set<String>()
             let packed = changes.count >= 4096 ? try CanonicalPathUniqueness(expectedCount: changes.count) : nil
             var validatedParents = Set<UInt32>()
+            var parentLookup = replacement.entries.makePathLookup()
             for index in changes.indices {
                 let path = changes.fullPath(at: index, root: replacement.root)
                 guard changes.validPath(at: index) else {
@@ -561,7 +567,7 @@ final class IndexWriter {
                 } else { unique = changed.insert(path).inserted }
                 guard unique else { throw invalidIndex("invalid or duplicate paged change path") }
                 guard changes.entry(at: index) != nil else { continue }
-                try replacement.entries.validateParents(of: path, validated: &validatedParents)
+                try replacement.entries.validateParents(of: path, lookup: &parentLookup, validated: &validatedParents)
             }
         }
         // Only a concrete complete coordinate batch proves that the immutable
@@ -569,7 +575,7 @@ final class IndexWriter {
         // batches on the established page validation path.
         var knownCompactionDecision: Bool?
         var canDeferQueryPages = false
-        if current.usesMappedBase, changes.count >= 4096, let priorIDs = previous.identities,
+        if prepared == nil, current.usesMappedBase, changes.count >= 4096, let priorIDs = previous.identities,
            previous.count == priorIDs.entryTable.count, previous.manifest.entryCount == previous.count,
            previous.pages.allSatisfy({ $0.entries.lineage == priorIDs.lineage }),
            CanonicalTreeMappedSource.hasStructuralChanges(changes, before: priorIDs.entryTable,
@@ -629,13 +635,24 @@ final class IndexWriter {
                 deferred = DeferredMappedDelta(identities: ids, recovery: state.map { RecoveryUpdate(state: $0) }, encoded: encoded)
             }
         }
-        let candidate = try previous.applying(changes, root: replacement.root, entries: replacement.entries)
+        if let prepared {
+            guard current.usesMappedBase, let ids = prepared.identities, let old = previous.identities,
+                  ids.session == old.session, ids.nextID >= old.nextID,
+                  ids.entryTable.sameStorageView(as: replacement.entries),
+                  ids.token == prepared.manifest.token, recoveryPathEqual(prepared.manifest.root, replacement.root),
+                  prepared.pages.allSatisfy({ $0.entries.lineage == ids.lineage }),
+                  prepared.count == replacement.entries.count else {
+                throw invalidIndex("buffered publication identity mismatch")
+            }
+        }
+        let candidate = try prepared.map { (pages: $0.pages, report: $0.memoryUpdate) } ??
+            previous.applying(changes, root: replacement.root, entries: replacement.entries)
         var identities: EntryIdentities?
         let recovery: RecoveryUpdate?
         if let deferred {
             identities = deferred.identities; recovery = deferred.recovery
         } else if current.usesMappedBase {
-            identities = try previous.identities?.applying(changes, root: replacement.root, entries: replacement.entries)
+            identities = try prepared?.identities ?? previous.identities?.applying(changes, root: replacement.root, entries: replacement.entries)
             identities?.setToken(token)
             guard let identities else { throw invalidIndex("mapped update missing identities") }
             if let position { recovery = RecoveryUpdate(state: position.state(token: token, identities: identities)) }
@@ -687,25 +704,40 @@ final class IndexWriter {
         } else {
             let name = token.identity.uuidString + ".emdelta"
             let journaled = CompactionPolicy.packsDeltas(current) && bytes.count <= 65_536
-            if !journaled { try publishFile(bytes, name: name) }
             let reference = DeltaReference(file: name, bytes: bytes.count, parent: current.token, token: token,
                 changeCount: encoded.operations, entryCount: replacement.entries.count, journal: journaled ? true : nil)
             var references = existing + [reference]
-            var writtenBytes = journaled ? 0 : bytes.count
+            var writtenBytes = 0
             var packed = false
+            // Stage packed payloads in memory until all cascading merges finish so
+            // neither a >64 KiB 32nd delta nor an intermediate tier-1 pack is
+            // F_FULLFSYNC'd to disk only to be immediately replaced and unlinked.
+            var pendingPacks: [String: Data] = [:]
             if CompactionPolicy.packsDeltas(current) {
                 while let range = DeltaPack.mergeRange(references, preserving: deltaPackBoundary) {
                     let (data, pack) = try DeltaPack.encode(references[range], directory: canonical) { item in
-                        if item.file == name && journaled { return ImmutableColumn(Array(bytes)) }
+                        if item.file == name { return ImmutableColumn(Array(bytes)) }
+                        if let staged = pendingPacks[item.file] { return ImmutableColumn(Array(staged)) }
                         if item.isJournaled { return try self.database.delta(item) }
                         return try ReadOnlyMapping(url: self.canonical.appendingPathComponent(item.file), expectedBytes: item.bytes).bytes
                     }
-                    try publishFile(data, name: pack.file)
-                    writtenBytes += data.count
+                    for item in references[range] { pendingPacks.removeValue(forKey: item.file) }
+                    pendingPacks[pack.file] = data
                     references.replaceSubrange(range, with: [pack]); packed = true
                 }
             }
-            let journalDelta = journaled && references.contains(where: { $0.file == name }) ? (bytes, reference) : nil
+            let deltaSurvived = references.contains(where: { $0.file == name })
+            if deltaSurvived && !journaled {
+                try publishFile(bytes, name: name)
+                writtenBytes += bytes.count
+            }
+            for item in references {
+                if let data = pendingPacks[item.file] {
+                    try publishFile(data, name: item.file)
+                    writtenBytes += data.count
+                }
+            }
+            let journalDelta = journaled && deltaSurvived ? (bytes, reference) : nil
             if journalDelta != nil { writtenBytes += bytes.count }
             manifest = IndexManifest(formatVersion: current.usesMappedBase ?
                 (references.contains(where: \.isJournaled) ? 6 : references.contains { $0.transactions != nil } ? 5 : 4) :
@@ -804,7 +836,10 @@ final class IndexWriter {
             guard recovery.token == token, recovery.session == source.stableSession, recovery.nextID == source.nextStableID,
                   recoveryPathEqual(recovery.binding.root, root) else { throw invalidIndex("mapped base recovery head mismatch") }
         }
-        let file = try MappedBaseFormat.stage(source: source, directory: canonical)
+        // Compress compaction rewrites inline (avoiding an immediate second full-base
+        // rewrite + verification read 1s later), while keeping initial mappedBase
+        // publication fast so first search results appear before idle compression.
+        let file = try MappedBaseFormat.stage(source: source, directory: canonical, compress: mode == "compaction")
         let base = try MappedBaseFormat.decode(ReadOnlyMapping(url: file.url, expectedBytes: file.byteCount).bytes)
         let name = token.identity.uuidString + ".emseg"
         let manifest = IndexManifest(formatVersion: 4, token: token, root: root, startedAt: startedAt,
@@ -884,13 +919,24 @@ final class IndexWriter {
         lastWrite = StorageWriteReport(mode: mode, writtenBytes: writtenBytes, changedEntries: changedEntries,
                                        activeFiles: manifest.storageFiles.count)
         try checkpoint(.beforeReclaim)
-        lastWrite?.reclamation = collectGarbage()
+        // Appending a live delta cannot obsolete an earlier live file/row.
+        // Avoid enumerating storage and journal rows on each small commit.
+        // Use a 60-minute fallback deadline so it does not collide right before
+        // the >=32-minute 32-commit deltaPack reclamation pass.
+        let active = Set(manifest.storageFiles + (manifest.deltas ?? []).map(\.file))
+        let elapsed = reclamationNow() - lastReclamationAt
+        if let previous = reclaimedActiveFiles, previous.isSubset(of: active),
+           elapsed >= 0, elapsed < 3_600_000 {
+            reclaimedActiveFiles = active
+        } else { lastWrite?.reclamation = collectGarbage() }
         try checkpoint(.afterReclaim)
     }
 
     /// Requires the writer lease. Failure never rolls back an already committed snapshot.
     @discardableResult
     func collectGarbage() -> ReclamationReport {
+        reclamationPasses += 1
+        reclaimedActiveFiles = nil
         var report = ReclamationReport()
         do {
             let lease: ReaderLease
@@ -929,6 +975,8 @@ final class IndexWriter {
                     report.removedJournalRows = reclaimed.rows
                     report.removedJournalBytes = reclaimed.bytes
                 }
+                reclaimedActiveFiles = active.union((manifest?.deltas ?? []).map(\.file))
+                lastReclamationAt = reclamationNow()
             }
         } catch { report.error = String(describing: error) }
         return report

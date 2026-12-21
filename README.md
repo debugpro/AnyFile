@@ -25,6 +25,8 @@ The app starts or connects to background indexing automatically. Closing its win
 
 ## Index storage and upgrades
 
+Search changes are published in memory, with ordinary updates committed in batches every 180 seconds or earlier under capacity pressure. Continuously verified local read-only volumes avoid repeated online scans; unjournaled volumes are still repaired on reopen. An orderly indexer shutdown commits remaining changes. After an unexpected exit, filesystem event history recovers changes not yet committed when that history is available.
+
 The index lives in `AnyFileIndex` beside the app, outside its signed bundle. Stop the old background indexer before replacing the app, and keep the replacement in the same location to reuse that index. Ad hoc signing can cause the access setup reminder to appear again after an upgrade.
 
 **Upgrading from the public 0.2.41 release requires a clean index rebuild:**
@@ -33,7 +35,7 @@ The index lives in `AnyFileIndex` beside the app, outside its signed bundle. Sto
 2. Delete the old `AnyFileIndex` folder. This removes the index and background configuration, not your original files.
 3. Replace the app, reopen it and follow the access instructions.
 
-The index format is unchanged between 0.2.59 and 0.2.65; those upgrades do not require deleting `AnyFileIndex`. Future compatibility requirements will be documented with the relevant release.
+The index format is unchanged between 0.2.59 and 0.2.76; those upgrades do not require deleting `AnyFileIndex`. Future compatibility requirements will be documented with the relevant release.
 
 ## Build and package
 
@@ -90,6 +92,16 @@ python3 scripts/test-persistence-cli.py
 ```
 
 Synthetic engine measurements exclude whole-disk traversal and GUI latency. Regression tests and opt-in benchmarks live in `Tests`; their environment flags and workload definitions are documented in the test sources.
+
+For a read-only I/O recording of an existing background indexer:
+
+```sh
+xcrun clang -O2 -dynamiclib scripts/process-usage.c -o .build/libprocess-usage.dylib
+python3 scripts/monitor-index-io.py --pid INDEXER_PID --db /path/to/AnyFileIndex/root-index \
+  --duration 86400 --output .build/index-io.jsonl
+```
+
+Use the index directory shown in the app's index details. The recorder never starts or stops indexing and creates a new output file. System process I/O counters differ from SSD NAND wear. `indexPayloadBytesWritten` counts encoded index payload only, excluding SQLite and filesystem overhead. Short synthetic workloads do not establish daily background I/O. Add `--include-paths` to record up to 32 local directory counters for diagnosis; omit it when sharing logs.
 
 ## Source layout
 

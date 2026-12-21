@@ -328,6 +328,8 @@ final class PageEntries: RandomAccessCollection {
     var endIndex: Int { owned?.count ?? contiguous?.count ?? addresses.count }
     var ownedRecordCount: Int { owned?.count ?? 0 }
     var storedAddressCount: Int { addresses.count }
+    /// Construction work only; reused objects do not perform these lookups again.
+    private(set) var pathLookupRows = 0
     init(_ entries: [TreeEntry]) {
         owned = entries; lineage = nil; pageNumbers = []; recordPages = []; addresses = []; contiguous = nil
     }
@@ -349,12 +351,13 @@ final class PageEntries: RandomAccessCollection {
         owned = nil; self.lineage = lineage; pageNumbers = numbers; recordPages = pages
         addresses = []; contiguous = (first, rows.count)
     }
-    init(nodes: [UInt32], table: EntryTable) throws {
+    init(nodes: [UInt32], table: EntryTable, pathLookupRows: Int = 0) throws {
+        self.pathLookupRows = pathLookupRows
         var numbers: [UInt32] = [], pages: [EntryRecordPage] = [], rows: [UInt32] = []
         var slots: [UInt32: UInt32] = [:]
         rows.reserveCapacity(nodes.count)
         for id in nodes {
-            guard table.entry(atNode: UInt64(id)) != nil else { throw invalidIndex("missing shared record coordinate") }
+            guard table.containsNode(UInt64(id)) else { throw invalidIndex("missing shared record coordinate") }
             let number = id >> 8, slot: UInt32
             if let existing = slots[number] { slot = existing }
             else {
@@ -389,7 +392,7 @@ final class PageEntries: RandomAccessCollection {
             }
             return local
         }
-        try self.init(nodes: nodes, table: table)
+        try self.init(nodes: nodes, table: table, pathLookupRows: paths.count)
     }
     private init(rebinding prior: PageEntries, pages: [EntryRecordPage]) {
         owned = nil; lineage = prior.lineage; pageNumbers = prior.pageNumbers

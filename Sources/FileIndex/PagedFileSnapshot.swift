@@ -3,10 +3,28 @@ import SearchCore
 
 
 
+/// Immutable page paths, with a thread-safe, connection-local boundary cache.
+/// No cold base path/ancestor reads after the first comparison of this page.
+private final class FilePageBoundary {
+    private let lock = NSLock()
+    private var last: [UInt8]?
+    func compare(_ paths: PagePaths, to bytes: UnsafeBufferPointer<UInt8>) -> Int {
+        guard !paths.isEmpty else { return -1 }
+        lock.lock()
+        if last == nil { last = Array(paths[paths.count - 1].utf8) }
+        let value = last!
+        lock.unlock()
+        if value.elementsEqual(bytes) { return 0 }
+        return value.lexicographicallyPrecedes(bytes) ? -1 : 1
+    }
+}
+
 final class FilePage {
     let paths: PagePaths
     let entries: PageEntries
     let search: IndexSnapshot
+    private var boundary = FilePageBoundary()
+    func compareLastPath(to bytes: UnsafeBufferPointer<UInt8>) -> Int { boundary.compare(paths, to: bytes) }
     /// Construct only from the validated base-coordinate binding, before delta
     /// replay. No full path, provenance map, or per-row record address is built.
     init(base: BasePathColumns, rows: Range<Int>, lineage: UUID,
@@ -187,10 +205,23 @@ final class FilePage {
             var canonicalAlias = false
             try path.withUTF8 { bytes in
                 var comparison = -1
-                while let old, cursor < old.paths.count {
-                    comparison = old.paths.compare(at: cursor, utf8: bytes, scratch: &scratch)
-                    if comparison >= 0 { break }
-                    rows.append(UInt32(cursor)); cursor += 1
+                if let old, cursor < old.paths.count {
+                    // Output still retains every coordinate, but only logarithmic
+                    // path comparisons touch the mapped base for a sparse edit.
+                    var lower = cursor, upper = old.paths.count
+                    if order.count > max(1, old.paths.count / 32) {
+                        // Dense edits retain the linear merge's bounded total work.
+                        while lower < upper && old.paths.compare(at: lower, utf8: bytes, scratch: &scratch) < 0 { lower += 1 }
+                    } else {
+                        while lower < upper {
+                            let middle = lower + (upper - lower) / 2
+                            if old.paths.compare(at: middle, utf8: bytes, scratch: &scratch) < 0 { lower = middle + 1 }
+                            else { upper = middle }
+                        }
+                    }
+                    rows.append(contentsOf: (cursor..<lower).lazy.map(UInt32.init))
+                    cursor = lower
+                    if cursor < old.paths.count { comparison = old.paths.compare(at: cursor, utf8: bytes, scratch: &scratch) }
                 }
                 if let old, cursor < old.paths.count, comparison == 0 {
                     origins[position] = cursor; cursor += 1
@@ -250,13 +281,32 @@ final class FilePage {
         }
     }
 
+    private static func sharedEntries<Changes: DeltaBatch>(source: EditSource<Changes>, rows: ArraySlice<UInt32>,
+                                                          paths: PagePaths, table: EntryTable) throws -> PageEntries {
+        guard let old = source.old, old.entries.lineage == table.lineage else {
+            return try PageEntries(paths: paths, table: table)
+        }
+        var lookup = table.makePathLookup(), resolved = 0
+        let nodes = try rows.enumerated().map { row, coordinate -> UInt32 in
+            // Only retained rows carry a coordinate proof. A replacement can
+            // have the same path/kind but a different, recycled local slot.
+            if coordinate & EditTag.bit == 0, let local = old.entries.localNode(at: Int(coordinate)) { return local }
+            resolved += 1
+            guard let id = lookup.localNode(at: paths[row]), let local = UInt32(exactly: id) else {
+                throw invalidIndex("missing edited record path")
+            }
+            return local
+        }
+        return try PageEntries(nodes: nodes, table: table, pathLookupRows: resolved)
+    }
+
     private init<Changes: DeltaBatch>(source: EditSource<Changes>, rows: ArraySlice<UInt32>, shared: EntryTable?) throws {
         precondition(rows.count <= PagedFileIndexSnapshot.pageSize)
         if let old = source.old, rows.count == old.paths.count,
            rows.enumerated().allSatisfy({ source.origin($0.element) == $0.offset && source.kind($0.element) == old.search.kind(at: $0.offset) }) {
-            if let shared { entries = try PageEntries(paths: old.paths, table: shared) }
+            if let shared { entries = try Self.sharedEntries(source: source, rows: rows, paths: old.paths, table: shared) }
             else { entries = PageEntries(rows.map { source.entry($0) }) }
-            search = old.search; paths = old.paths; return
+            search = old.search; paths = old.paths; boundary = old.boundary; return
         }
         let sources = source.old.map { [$0] } ?? []
         let insertedCount = rows.reduce(0) { $0 + (source.origin($1) == nil ? 1 : 0) }
@@ -288,7 +338,7 @@ final class FilePage {
             builtPaths = PagePaths(composing: sources.map(\.paths) + [PagePaths(insertedPaths, names: inserted)],
                 addresses: addresses, names: builtSearch, fallbackPaths: Array(selectedPaths))
         }
-        if let shared { entries = try PageEntries(paths: builtPaths, table: shared) }
+        if let shared { entries = try Self.sharedEntries(source: source, rows: rows, paths: builtPaths, table: shared) }
         else { entries = PageEntries(rows.map { source.entry($0) }) }
         search = builtSearch; paths = builtPaths
     }
@@ -301,7 +351,7 @@ final class FilePage {
         else {
             search = try IndexSnapshot.composing(sources: [old.search], addresses: entries.indices.map(UInt32.init), kinds: entries.map(\.kind))
         }
-        self.paths = paths.reusingParents(names: search)
+        self.paths = paths.reusingParents(names: search); boundary = old.boundary
     }
     init(paths: PagePaths, entries: PageEntries, reusing old: FilePage, changedKinds: Bool) throws {
         self.entries = entries
@@ -309,14 +359,56 @@ final class FilePage {
         else {
             search = try IndexSnapshot.composing(sources: [old.search], addresses: entries.indices.map(UInt32.init), kinds: entries.map(\.kind))
         }
-        self.paths = paths.reusingParents(names: search)
+        self.paths = paths.reusingParents(names: search); boundary = old.boundary
     }
-    private init(paths: PagePaths, entries: PageEntries, search: IndexSnapshot) {
-        self.paths = paths; self.entries = entries; self.search = search
+    private init(paths: PagePaths, entries: PageEntries, search: IndexSnapshot, boundary: FilePageBoundary) {
+        self.paths = paths; self.entries = entries; self.search = search; self.boundary = boundary
     }
     func rebinding(to table: EntryTable) throws -> FilePage {
         let updated = try entries.rebinding(to: table, paths: paths)
-        return updated === entries ? self : FilePage(paths: paths, entries: updated, search: search)
+        return updated === entries ? self : FilePage(paths: paths, entries: updated, search: search, boundary: boundary)
+    }
+    /// Merge two adjacent canonical pages without materializing full paths or
+    /// re-resolving shared local coordinates when both sides share the table lineage.
+    static func merging(_ left: FilePage, _ right: FilePage, shared: EntryTable?) throws -> FilePage {
+        let leftCount = left.paths.count, rightCount = right.paths.count
+        var addresses: [UInt32] = [], kinds: [UInt8] = []
+        addresses.reserveCapacity(leftCount + rightCount)
+        kinds.reserveCapacity(leftCount + rightCount)
+        for row in 0..<leftCount {
+            addresses.append(UInt32(row))
+            kinds.append(left.search.kind(at: row))
+        }
+        for row in 0..<rightCount {
+            addresses.append((UInt32(1) << 16) | UInt32(row))
+            kinds.append(right.search.kind(at: row))
+        }
+        let builtSearch = try IndexSnapshot.composing(sources: [left.search, right.search], addresses: addresses, kinds: kinds)
+        let builtPaths = PagePaths(composing: [left.paths, right.paths], addresses: addresses, names: builtSearch,
+            fallbackPaths: Array(left.paths) + Array(right.paths))
+        let builtEntries: PageEntries
+        if let shared, left.entries.lineage == shared.lineage, right.entries.lineage == shared.lineage {
+            var nodes: [UInt32] = []
+            nodes.reserveCapacity(leftCount + rightCount)
+            var allBound = true
+            for row in 0..<leftCount {
+                if let local = left.entries.localNode(at: row) { nodes.append(local) }
+                else { allBound = false; break }
+            }
+            if allBound {
+                for row in 0..<rightCount {
+                    if let local = right.entries.localNode(at: row) { nodes.append(local) }
+                    else { allBound = false; break }
+                }
+            }
+            builtEntries = allBound ? try PageEntries(nodes: nodes, table: shared, pathLookupRows: 0) :
+                try PageEntries(paths: builtPaths, table: shared)
+        } else if let shared {
+            builtEntries = try PageEntries(paths: builtPaths, table: shared)
+        } else {
+            builtEntries = PageEntries(Array(left.entries) + Array(right.entries))
+        }
+        return FilePage(paths: builtPaths, entries: builtEntries, search: builtSearch, boundary: right.boundary)
     }
 }
 
@@ -476,8 +568,8 @@ public final class PagedFileIndexSnapshot {
             let target = path.withUTF8 { bytes -> Int in
                 var lo = 0, hi = pages.count
                 while lo < hi {
-                    let mid = (lo + hi) / 2, paths = pages[mid].paths
-                    if paths.compare(at: paths.count - 1, utf8: bytes) < 0 { lo = mid + 1 } else { hi = mid }
+                    let mid = (lo + hi) / 2
+                    if pages[mid].compareLastPath(to: bytes) < 0 { lo = mid + 1 } else { hi = mid }
                 }
                 return max(0, min(lo, pages.count - 1))
             }
@@ -492,6 +584,7 @@ public final class PagedFileIndexSnapshot {
                 // metadata-only case the shared path only rebinds record references.
                 var replacements: [(Int, TreeEntry)] = []
                 var coordinatesChanged = false
+                var scratch = BasePathComparisonScratch()
                 for index in updates {
                     guard let entry = changes.entry(at: index) else { break }
                     var path = changes.fullPath(at: index, root: root)
@@ -499,7 +592,7 @@ public final class PagedFileIndexSnapshot {
                         var lo = 0, hi = old.paths.count
                         while lo < hi {
                             let mid = (lo + hi) / 2
-                            if old.paths.compare(at: mid, utf8: bytes) < 0 { lo = mid + 1 } else { hi = mid }
+                            if old.paths.compare(at: mid, utf8: bytes, scratch: &scratch) < 0 { lo = mid + 1 } else { hi = mid }
                         }
                         return lo
                     }
@@ -539,7 +632,7 @@ public final class PagedFileIndexSnapshot {
             if let last = merged.last, (last.paths.count < Self.pageSize / 2 || page.paths.count < Self.pageSize / 2),
                last.paths.count + page.paths.count <= Self.pageSize {
                 merged.removeLast()
-                merged.append(try share(FilePage(paths: Array(last.paths) + Array(page.paths), entries: Array(last.entries) + Array(page.entries), borrowing: [last, page])))
+                merged.append(try FilePage.merging(last, page, shared: shared))
             } else { merged.append(page) }
         }
         let oldPages = Set(pages.map(ObjectIdentifier.init)), oldColumns = Set(pages.map { ObjectIdentifier($0.search) })

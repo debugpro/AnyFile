@@ -26,10 +26,10 @@ enum CanonicalSubtreeVisitor {
                 var scratch = BasePathComparisonScratch()
                 var lower = 0, upper = snapshot.pages.count
                 while lower < upper {
-                    let middle = (lower + upper) / 2, paths = snapshot.pages[middle].paths
+                    let middle = (lower + upper) / 2
                     // Published canonical pages are nonempty, as required by
                     // address(atPath:) and the existing snapshot search layout.
-                    if paths.compare(at: paths.count - 1, utf8: lowerBytes, scratch: &scratch) < 0 {
+                    if snapshot.pages[middle].compareLastPath(to: lowerBytes) < 0 {
                         lower = middle + 1
                     } else { upper = middle }
                 }

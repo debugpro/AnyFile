@@ -27,9 +27,9 @@ enum ReconciliationDeltaBatch: DeltaBatch {
         return .coordinates(try CoordinateDeltaBatch(from: old.entries, to: new.entries))
     }
 
-    static func prefersCoordinates(_ scan: DirectoryScan, previousCount: Int) -> Bool {
+    static func prefersCoordinates(_ scan: DirectoryScan, previousCount: Int, preservedCount: Int = 0) -> Bool {
         guard previousCount > 0, case .referenced(let reference) = scan else { return false }
-        let removedLowerBound = Swift.max(0, previousCount - reference.summary.count)
+        let removedLowerBound = Swift.max(0, previousCount - (reference.summary.count + preservedCount))
         let estimated = Swift.max(reference.changes.count, removedLowerBound)
         // ceil(previousCount/4), written without a potentially overflowing sum.
         let threshold = previousCount / 4 + (previousCount % 4 == 0 ? 0 : 1)

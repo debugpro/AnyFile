@@ -57,8 +57,10 @@ final class CompactionPolicyTests: XCTestCase {
         XCTAssertFalse(CompactionPolicy.requiresCompaction(mapped, adding: 512))
         var packed = mapped.deltas![0]; packed.transactions = 4096
         let ready = withDeltas([packed])
-        XCTAssertTrue(CompactionPolicy.shouldPrepare(ready))
+        XCTAssertFalse(CompactionPolicy.shouldPrepare(ready), "tiny transactions must not repeatedly rewrite the base")
         XCTAssertFalse(CompactionPolicy.requiresCompaction(ready, adding: 512))
+        packed.transactions = 7168
+        XCTAssertTrue(CompactionPolicy.shouldPrepare(withDeltas([packed])), "background compaction must prepare before hitting the hard 8192 transaction wall")
         packed.transactions = 8192
         XCTAssertTrue(CompactionPolicy.requiresCompaction(withDeltas([packed]), adding: 512))
     }

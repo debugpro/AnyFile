@@ -81,6 +81,9 @@ final class IdentityBindingsTests: XCTestCase {
             XCTAssertNil(seen.updateValue(stable, forKey: local), file: file, line: line)
             XCTAssertEqual(bindings.stable(at: local), stable, file: file, line: line)
             XCTAssertEqual(bindings.local(for: stable), local, file: file, line: line)
+            XCTAssertTrue(bindings.matches(local: local, stable: stable), file: file, line: line)
+            XCTAssertFalse(bindings.matches(local: local, stable: 0), file: file, line: line)
+            XCTAssertFalse(bindings.matches(local: local + 1, stable: stable), file: file, line: line)
         }
         XCTAssertEqual(seen, expected, file: file, line: line)
         XCTAssertEqual(ordered, expected.values.sorted(), file: file, line: line)

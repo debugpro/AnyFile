@@ -234,7 +234,7 @@ struct PagePaths: RandomAccessCollection {
             if let existing = slots[identity] { slot = existing }
             else {
                 guard sources.count < 16 else {
-                    self = Self.coalescingParents(input, addresses: addresses, names: names, paths: materializedPaths()); return
+                    self = Self.coalescingParents(input, addresses: addresses, names: names, fallbackPaths: materializedPaths); return
                 }
                 slot = sources.count; slots[identity] = slot; sources.append(value.source)
                 retainedBytes += value.source.ownedBytes
@@ -247,16 +247,17 @@ struct PagePaths: RandomAccessCollection {
             flattened.append(UInt32(slot) << 16 | UInt32(value.row))
         }
         guard retainedBytes <= Swift.max(65_536, liveBytes * 2) else {
-            self = Self.coalescingParents(input, addresses: addresses, names: names, paths: materializedPaths()); return
+            self = Self.coalescingParents(input, addresses: addresses, names: names, fallbackPaths: materializedPaths); return
         }
         self.init(storage: .fragments(ParentFragments(sources: sources, addresses: flattened)), names: names, parentLayout: ParentLayout())
     }
     /// Consolidate overlay parents without replacing the unaffected base parent
     /// coordinates. Both sources and row references remain flat and bounded.
+    /// Reads only the few owned rows' parents instead of materializing all 4096 base paths.
     private static func coalescingParents(_ input: [PagePaths], addresses: [UInt32],
-                                          names: IndexSnapshot, paths: [String]) -> PagePaths {
+                                          names: IndexSnapshot, fallbackPaths: () -> [String]) -> PagePaths {
         var sources: [ParentSource] = [], slots: [ObjectIdentifier: Int] = [:]
-        var output = [UInt32](repeating: .max, count: addresses.count), ownedRows: [Int] = []
+        var output = [UInt32](repeating: .max, count: addresses.count), ownedRows: [(logical: Int, source: ParentSource, row: Int)] = []
         for (logical, address) in addresses.enumerated() {
             let source = Int(address >> 16), row = Int(address & 0xffff)
             precondition(source < input.count && row < input[source].count)
@@ -265,23 +266,20 @@ struct PagePaths: RandomAccessCollection {
             else if case .base = value.source.payload, sources.count < 15 {
                 let slot = sources.count; slots[identity] = slot; sources.append(value.source)
                 output[logical] = UInt32(slot) << 16 | UInt32(value.row)
-            } else { ownedRows.append(logical) }
+            } else { ownedRows.append((logical, value.source, value.row)) }
         }
-        guard !sources.isEmpty else { return PagePaths(paths, names: names) }
+        guard !sources.isEmpty else { return PagePaths(fallbackPaths(), names: names) }
         var parents: [String] = [], rows: [UInt16] = [], lookup: [Data: UInt16] = [:]
         rows.reserveCapacity(ownedRows.count)
-        for (ownedRow, logical) in ownedRows.enumerated() {
-            var path = paths[logical]
-            path.withUTF8 { bytes in
-                guard let slash = bytes.lastIndex(of: 47) else { preconditionFailure("page path without a parent") }
-                let key = Data(bytes: bytes.baseAddress!, count: slash)
-                if let parent = lookup[key] { rows.append(parent) }
-                else {
-                    let parent = UInt16(parents.count); lookup[key] = parent; rows.append(parent)
-                    parents.append(String(decoding: key, as: UTF8.self))
-                }
+        for (ownedRow, item) in ownedRows.enumerated() {
+            let parentString = item.source.parent(at: item.row)
+            let key = Data(parentString.utf8)
+            if let parent = lookup[key] { rows.append(parent) }
+            else {
+                let parent = UInt16(parents.count); lookup[key] = parent; rows.append(parent)
+                parents.append(parentString)
             }
-            output[logical] = UInt32(sources.count) << 16 | UInt32(ownedRow)
+            output[item.logical] = UInt32(sources.count) << 16 | UInt32(ownedRow)
         }
         if !ownedRows.isEmpty {
             sources.append(ParentSource(payload: .owned(parents: parents, rows: rows), layout: ParentLayout(), count: ownedRows.count))

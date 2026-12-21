@@ -41,10 +41,17 @@ extension MappedBaseSource {
 extension MappedBaseFormat {
     static func stage<S: StreamedMappedBaseSource>(source: S, directory: URL, encoding: RecordEncoding = .blocked,
                                          compress: Bool = false) throws -> StagedSegment {
-        let file = try StagedSegment(directory: directory, rawWrite: { descriptor in try write(source: source, descriptor: descriptor, encoding: encoding) })
-        if compress, encoding == .blocked, file.byteCount >= 4 * 1024 * 1024,
-           FilesystemCompression.supports(directory), !CompressionControl.shared.isStopping {
-            _ = file.tryFilesystemCompression(digestRange: digestRange)
+        let mayCompress = compress && encoding == .blocked && FilesystemCompression.supports(directory) &&
+            !CompressionControl.shared.isStopping
+        // Defer F_FULLFSYNC on the temporary uncompressed staging file when we are
+        // about to replace it with a UF_COMPRESSED copy; synchronize if compression
+        // is skipped or rejected so durability before publication is unchanged.
+        let file = try StagedSegment(directory: directory, sync: !mayCompress,
+            rawWrite: { descriptor in try write(source: source, descriptor: descriptor, encoding: encoding) })
+        if mayCompress {
+            let compressed = file.byteCount >= 4 * 1024 * 1024 &&
+                file.tryFilesystemCompression(digestRange: digestRange)
+            if !compressed { try file.synchronize() }
         }
         return file
     }

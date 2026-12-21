@@ -21,7 +21,7 @@ case "${STRIP_SYMBOLS:-1}" in
 esac
 mv -f "$executable_tmp" "$app/Contents/MacOS/AnyFile"
 helper="$app/Contents/Library/LoginItems/AnyFileIndexer.app"
-mkdir -p "$helper/Contents/MacOS"
+mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
 helper_tmp=$(mktemp "$helper/Contents/MacOS/.AnyFileIndexer.XXXXXX")
 cp .build/release/AnyFileIndexer "$helper_tmp"
 chmod 755 "$helper_tmp"
@@ -30,12 +30,14 @@ case "${STRIP_SYMBOLS:-1}" in
 esac
 mv -f "$helper_tmp" "$helper/Contents/MacOS/AnyFileIndexer"
 cp Resources/Info.plist "$helper/Contents/Info.plist"
+cp Resources/AppIcon.icns "$helper/Contents/Resources/AppIcon.icns"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.anyfile.app.indexer' "$helper/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleExecutable AnyFileIndexer' "$helper/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleName AnyFile Indexer' "$helper/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Add :LSUIElement bool true' "$helper/Contents/Info.plist"
 codesign --force --sign "$identity" --identifier local.anyfile.app.indexer "$helper"
 cp Resources/Info.plist "$app/Contents/Info.plist"
+cp Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 cp Resources/local.anyfile.app.indexer.plist "$app/Contents/Library/LaunchAgents/"
 plutil -lint "$app/Contents/Library/LaunchAgents/local.anyfile.app.indexer.plist"
 plutil -lint "$app/Contents/Info.plist"

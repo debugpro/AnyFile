@@ -39,6 +39,9 @@ public final class ReadOnlyMapping: @unchecked Sendable {
         return clipped.bytes.slice(prefix..<prefix + range.count)
     }
     deinit { munmap(address, count); close(descriptor) }
+    public func adviseRandom() {
+        _ = madvise(address, count, MADV_RANDOM)
+    }
     public var bytes: ImmutableColumn<UInt8> { ImmutableColumn(mapping: self) }
 }
 
@@ -54,6 +57,9 @@ public struct ImmutableColumn<Element: FixedWidthInteger & Sendable>: RandomAcce
     public var startIndex: Int { 0 }
     public var endIndex: Int { count }
     public var isMapped: Bool { mapping != nil }
+    /// Hint the VM pager against sequential read-ahead on random-access columns
+    /// (especially helpful on UF_COMPRESSED segments where fault-around pulls extra 64 KiB chunks).
+    public func adviseRandom() { mapping?.adviseRandom() }
     /// A short slice can still own a much larger backing array. Retention
     /// budgets charge the backing storage, not only the visible element range.
     var ownedStorageBytes: Int { (owned?.capacity ?? 0) * MemoryLayout<Element>.stride }

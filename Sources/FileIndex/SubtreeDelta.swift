@@ -75,8 +75,8 @@ extension PagedFileIndexSnapshot {
             var scratch = BasePathComparisonScratch()
             var lo = 0, hi = pages.count
             while lo < hi {
-                let mid = (lo + hi) / 2, paths = pages[mid].paths
-                if paths.compare(at: paths.count - 1, utf8: bytes, scratch: &scratch) < 0 { lo = mid + 1 } else { hi = mid }
+                let mid = (lo + hi) / 2
+                if pages[mid].compareLastPath(to: bytes) < 0 { lo = mid + 1 } else { hi = mid }
             }
             guard lo < pages.count else { return nil }
             let pageIndex = lo, paths = pages[lo].paths; lo = 0; hi = paths.count

@@ -2,6 +2,7 @@ import Foundation
 import Darwin
 import CoreServices
 import SearchCore
+import CFilesystemSupport
 
 
 
@@ -26,6 +27,14 @@ struct ResidentTestHooks {
     var changeCaptureBudget: ChangePathBudget? = .resident
     var incrementalCoordinatePlanChosen: ((Bool) -> Void)?
     var incrementalBatchFinished: ((ResidentStatus) -> Void)?
+    var beforeBufferedCommit: (() throws -> Void)?
+    var persistencePathLimit = 16384
+    var periodicTimerFired: (() -> Void)?
+    var captureTopology: (() throws -> VolumeEventScope)?
+    var beforeVolumeWatcherStart: (() throws -> Void)?
+    var beforeReconciliationSeed: (() throws -> Void)?
+    var isNoBrowseMount: ((String) -> Bool)?
+    var noBrowseSettleMilliseconds: Double?
 }
 
 /// Serialized updates and a short publication lock. Search owns a complete immutable generation.
@@ -52,6 +61,18 @@ public final class ResidentIndex {
     private var reconciliationInvalidated = false
     private let publication = NSLock()
     private var current: PagedFileIndexSnapshot?
+    private var durableSnapshot: PagedFileIndexSnapshot?
+    private var bufferedBase: IncrementalTree?
+    private var bufferedPaths = Set<String>()
+    private var bufferedPathBytes = 0
+    private var bufferedCoordinates = false
+    private var bufferedPosition: RecoveryPosition?
+    private var persistenceScheduled = false
+    private var acceleratedPersistenceScheduled = false
+    private var persistenceRetryAt: Double = 0
+    private var installingMaintenance = false
+    private let persistenceSeconds: Double
+    private let reconcileInterval: Double
     private var info = ResidentStatus()
     private var writer: IndexWriter?
     private var watcher: FileEvents?
@@ -65,13 +86,28 @@ public final class ResidentIndex {
     private var full = false
     private var scheduled = false
     private var pendingCheckpoint: RecoveryState?
+    private var durableEventIDState: UInt64 = 0
+    private var durableVolumeCheckpointState: VolumeEventCheckpoint?
     private var checkpointScheduled = false
     private var lastCheckpointAt: Double = 0
+    private var lastFlushAt: Double = 0
     private var stopped = false
     private let ingressLock = NSLock()
     private var incoming: [String: UInt32] = [:]
+    private var incomingPermissionDirs = Set<String>()
     private var incomingShallow = Set<String>()
     private var incomingFull = false
+    private var incomingFullReasons = Set<String>()
+    private var incomingDiagnostics: [[String: String]] = []
+    private var incomingTopologyChanged = false
+    private var incomingTopologyPaths = Set<String>()
+    private var topologyPending = false
+    private var pendingTopologyPaths = Set<String>()
+    private var deferredNoBrowseMounts = Set<String>()
+    private var topologySettledAt: Double = 0
+    private var topologyCaptureFailures = 0
+    private var repairFailureStreak = 0
+    private var pendingFullReasons = Set<String>()
     private var drainQueued = false
     private var incomingID: UInt64 = 0
     private var incomingVolumeIDs: [String: UInt64] = [:]
@@ -96,19 +132,22 @@ public final class ResidentIndex {
 
     public convenience init(store: PersistentIndexStore, root path: String, limit: Int = 1_000_000,
                 strict: Bool = false, reconcileSeconds: Double = 300, backgroundStartup: Bool = false,
-                forceReconcile: Bool = false) throws {
+                forceReconcile: Bool = false, persistenceSeconds: Double = 0) throws {
         try self.init(store: store, root: path, limit: limit, strict: strict,
                       reconcileSeconds: reconcileSeconds, backgroundStartup: backgroundStartup, hooks: ResidentTestHooks(),
-                      forceReconcile: forceReconcile)
+                      forceReconcile: forceReconcile, persistenceSeconds: persistenceSeconds)
     }
     init(store: PersistentIndexStore, root path: String, limit: Int, strict: Bool,
-         reconcileSeconds: Double, backgroundStartup: Bool, hooks: ResidentTestHooks, forceReconcile: Bool = false) throws {
-        guard limit > 0, reconcileSeconds >= 1 else { throw invalidIndex("invalid resident configuration") }
+         reconcileSeconds: Double, backgroundStartup: Bool, hooks: ResidentTestHooks, forceReconcile: Bool = false,
+         persistenceSeconds: Double = 0) throws {
+        guard limit > 0, reconcileSeconds >= 1, persistenceSeconds.isFinite, persistenceSeconds >= 0 else { throw invalidIndex("invalid resident configuration") }
         guard let resolved = realpath(path, nil) else { throw posixError("Resolve root") }
         root = String(cString: resolved); free(resolved)
         directory = store.directory; self.limit = limit; self.strict = strict
         backgroundWork = backgroundStartup; self.hooks = hooks
         self.forceReconcile = forceReconcile
+        self.persistenceSeconds = persistenceSeconds
+        self.reconcileInterval = reconcileSeconds
         writer = try IndexWriter(directory: store.directory)
         eventExclusions = [writer!.storage] + (root == "/" ? WholeDiskLayout.exclusions : [])
         info.entryLimit = limit
@@ -271,6 +310,8 @@ public final class ResidentIndex {
         // empty replay may now defer its next checkpoint write, so status must
         // not depend on that otherwise unnecessary write to initialize cursors.
         if let restored {
+            durableEventIDState = restored.eventID
+            durableVolumeCheckpointState = restored.volumeCheckpoint
             updateInfo {
                 $0.durableEventID = restored.eventID
                 $0.durableVolumeCursors = restored.volumeCheckpoint?.cursors
@@ -310,14 +351,14 @@ public final class ResidentIndex {
                 }
                 drainInbox(scheduleWork: false)
                 if usesVolumeEvents {
-                    if volumeScope != restored.volumeCheckpoint?.scope || volumeScope?.isCurrent() != true { full = true }
+                    if volumeScope != restored.volumeCheckpoint?.scope || volumeScope?.isCurrent() != true { requireFullScan("inventory-changed-during-startup") }
                     let scopes = volumeScope?.rescanPaths ?? []
                     for path in scopes { if let path = tree?.normalizedEventPath(path) { dirty.insert(path) } }
                     updateInfo { $0.startupRescanScopes = scopes }
                 } else if !useDevice {
                     // Mounts/journals may change during decoding or replay. Do not use
                     // a checkpoint accepted against the earlier inventory in that case.
-                    if hostScope != restored.hostScope || hostScope != (try? HostEventScope.capture(root: root, storage: writer!.storage)) { full = true }
+                    if hostScope != restored.hostScope || hostScope != (try? HostEventScope.capture(root: root, storage: writer!.storage)) { requireFullScan("host-scope-changed-during-startup") }
                     let scopes = hostScope?.rescanPaths ?? []
                     for path in scopes { if let path = tree?.normalizedEventPath(path) { dirty.insert(path) } }
                     updateInfo { $0.startupRescanScopes = scopes }
@@ -349,7 +390,7 @@ public final class ResidentIndex {
             if tree != nil {
                 drainInbox(scheduleWork: false)
                 if !full && (!dirty.isEmpty || !shallowDirty.isEmpty) { flush() }
-                dirty.removeAll(); shallowDirty.removeAll(); full = false
+                dirty.removeAll(); shallowDirty.removeAll(); full = false; pendingFullReasons.removeAll()
             }
             try reconcile()
         }
@@ -365,7 +406,29 @@ public final class ResidentIndex {
         timer.schedule(deadline: .now() + remaining, repeating: reconcileSeconds)
         timer.setEventHandler { [weak self] in
             guard let self, !self.stopped else { return }
-            self.full = true; self.schedule()
+            self.hooks.periodicTimerFired?()
+            // Replayable volumes do not need periodic full enumeration. Poll
+            // only mounts without journals while the captured inventory holds.
+            if let scope = self.volumeScope, scope.isCurrent() {
+                if self.volumeWatcher?.readOnlyRepairPaths().isEmpty == false {
+                    self.topologyPending = true; self.schedule(); return
+                }
+                let paths = self.volumeWatcher?.periodicRepairPaths() ?? Set(scope.rescanPaths)
+                self.updateInfo {
+                    $0.staticReadOnlyScopes = Set(scope.rescanPaths).subtracting(paths).sorted()
+                    $0.readOnlyPeriodicSkips = ($0.readOnlyPeriodicSkips ?? 0) + UInt64(Set(scope.rescanPaths).subtracting(paths).count)
+                    if !paths.isEmpty { $0.periodicRepairBatches = ($0.periodicRepairBatches ?? 0) + 1 }
+                }
+                for path in paths {
+                    if path == self.root { self.requireFullScan("periodic-unjournaled-root") }
+                    else { self.dirty.insert(path) }
+                }
+                if self.full || !self.dirty.isEmpty { self.schedule() }
+                return
+            }
+            if self.volumeScope != nil { self.topologyPending = true }
+            else { self.requireFullScan("periodic-unverified-history") }
+            self.schedule()
         }
         self.timer = timer; timer.resume()
     }
@@ -381,7 +444,7 @@ public final class ResidentIndex {
     public func requestReconciliation() {
         queue.async { [weak self] in
             guard let self, !self.stopped else { return }
-            self.full = true; self.schedule(delay: 0)
+            self.requireFullScan("explicit-reconnect"); self.schedule(delay: 0)
         }
     }
     public func view() throws -> (PagedFileIndexSnapshot, ResidentStatus) {
@@ -392,12 +455,12 @@ public final class ResidentIndex {
     public func stop() {
         queue.sync {
             guard !stopped else { return }
+            do { try persistBuffered() }
+            catch { updateInfo { $0.lastError = String(describing: error) } }
             // An older cursor remains safe after a crash; an orderly stop can
             // cheaply save the latest fully inspected no-change batch.
-            if let state = pendingCheckpoint, recoveryValidated, !full, reconciliationID == nil,
-               state.token == current?.manifest.token {
-                try? writer?.savePosition(state)
-            }
+            do { try persistPendingCheckpoint() }
+            catch { updateInfo { $0.lastError = String(describing: error) } }
             pendingCheckpoint = nil
             stopped = true; timer?.cancel(); timer = nil; watcher?.stop(); watcher = nil
             volumeWatcher?.stop(); volumeWatcher = nil
@@ -412,16 +475,111 @@ public final class ResidentIndex {
     private func updateInfo(_ body: (inout ResidentStatus) -> Void) {
         publication.lock(); body(&info); publication.unlock()
     }
-    private func publish(_ snapshot: PagedFileIndexSnapshot) {
-        pendingCheckpoint = nil
-        lastCheckpointAt = monotonicMilliseconds()
+    private func recordRepair(_ stage: String, _ detail: String, fields: [String: String] = [:]) {
+        var event = fields
+        event["time"] = String(Date().timeIntervalSince1970)
+        event["stage"] = stage; event["detail"] = String(detail.prefix(2048))
+        updateInfo { $0.repairEvents = Self.appendingRepairEvent(event, to: $0.repairEvents ?? []) }
+    }
+    /// Bounded diagnostics (64). Raw mount/flag `event` rows are noisy (a macOS
+    /// update emits 10-15 per burst) and must not evict the rare failure/decision
+    /// rows that explain a repair storm, so they are dropped first.
+    static func appendingRepairEvent(_ event: [String: String], to existing: [[String: String]]) -> [[String: String]] {
+        var events = existing
+        events.append(event)
+        while events.count > 64 {
+            if let noisy = events.firstIndex(where: { $0["stage"] == "event" }) { events.remove(at: noisy) }
+            else { events.removeFirst() }
+        }
+        return events
+    }
+    /// A changed root journal/object is a genuine OS reset, not a failed repair:
+    /// it keeps its own reason (and the immutable-subtree preservation) and must
+    /// not feed the failure backoff.
+    static func isRootJournalReset(_ message: String) -> Bool {
+        message.contains("watched root event journal changed") || message.contains("watched root object changed")
+    }
+    /// 5s, 15s, 45s, 135s, then 300s. Repeated failures of the same repair must not
+    /// become a back-to-back full-disk scan loop.
+    static func repairRetryDelay(failureStreak: Int) -> Double {
+        guard failureStreak > 1 else { return 5 }
+        return min(300, 5 * pow(3, Double(min(failureStreak - 1, 6))))
+    }
+    static func isNoBrowseMount(_ path: String) -> Bool {
+        var fs = statfs()
+        guard statfs(path, &fs) == 0 else { return false }
+        return fs.f_flags & UInt32(MNT_DONTBROWSE) != 0
+    }
+    private func isDeferredDuringTopologySettle(_ path: String) -> Bool {
+        guard path != root else { return false }
+        let rescan = volumeScope?.rescanPaths ?? []
+        return pendingTopologyPaths.contains { inside(path, $0) || inside($0, path) } ||
+            rescan.contains { inside(path, $0) || inside($0, path) }
+    }
+    private func measuredIO<T>(_ phase: String, _ body: () throws -> T) rethrows -> T {
+        var before: (UInt64, UInt64) = (0, 0)
+        let valid = withUnsafeMutablePointer(to: &before) { ptr in
+            ptr.withMemoryRebound(to: UInt64.self, capacity: 2) { af_process_disk_io($0) == 0 }
+        }
+        let began = monotonicMilliseconds()
+        defer {
+            var after: (UInt64, UInt64) = (0, 0)
+            let ok = valid && withUnsafeMutablePointer(to: &after) { ptr in
+                ptr.withMemoryRebound(to: UInt64.self, capacity: 2) { af_process_disk_io($0) == 0 }
+            }
+            if ok {
+                updateInfo {
+                    var values = $0.phaseIO?[phase] ?? [:]
+                    values["calls", default: 0] += 1
+                    values["readBytes", default: 0] += after.0 >= before.0 ? after.0 - before.0 : 0
+                    values["writeBytes", default: 0] += after.1 >= before.1 ? after.1 - before.1 : 0
+                    values["microseconds", default: 0] += UInt64(max(0, monotonicMilliseconds() - began) * 1000)
+                    if $0.phaseIO == nil { $0.phaseIO = [:] }
+                    $0.phaseIO![phase] = values
+                }
+            }
+        }
+        return try body()
+    }
+    private func requireFullScan(_ reason: String) {
+        if !pendingFullReasons.contains(reason) { recordRepair("request-full", reason) }
+        full = true
+        pendingFullReasons.insert(reason)
+    }
+
+    private static func fullScanReasons(flags: UInt32) -> Set<String> {
+        var reasons = Set<String>()
+        for (flag, reason) in [(kFSEventStreamEventFlagUserDropped, "user-dropped-events"),
+                               (kFSEventStreamEventFlagKernelDropped, "kernel-dropped-events"),
+                               (kFSEventStreamEventFlagEventIdsWrapped, "event-ids-wrapped"),
+                               (kFSEventStreamEventFlagRootChanged, "watched-root-changed")] {
+            if flags & UInt32(flag) != 0 { reasons.insert(reason) }
+        }
+        return reasons
+    }
+    private func publish(_ snapshot: PagedFileIndexSnapshot, durable: Bool = true, updatesRecovery: Bool = true) {
+        if durable { durableSnapshot = snapshot }
+        if updatesRecovery {
+            pendingCheckpoint = nil
+            lastCheckpointAt = monotonicMilliseconds()
+        }
         publication.lock()
         current = snapshot; info.manifest = snapshot.manifest; info.lastStorageWrite = writer?.lastWrite
+        info.storageReclamationPasses = writer.map { UInt64($0.reclamationPasses) }
         info.storageRevision = UUID()
         info.memoryUpdate = snapshot.memoryUpdate; info.identitySession = snapshot.identitySession
+        info.pendingPersistence = bufferedBase != nil
+        if durable, let write = writer?.lastWrite {
+            info.durablePublications = (info.durablePublications ?? 0) + 1
+            info.indexPayloadBytesWritten = (info.indexPayloadBytesWritten ?? 0) + UInt64(max(0, write.writtenBytes))
+            info.payloadBytesByWriteMode = info.payloadBytesByWriteMode ?? [:]
+            info.payloadBytesByWriteMode![write.mode, default: 0] += UInt64(max(0, write.writtenBytes))
+        } else if !durable { info.memoryPublications = (info.memoryPublications ?? 0) + 1 }
         publication.unlock()
-        scheduleCompaction()
-        scheduleStorageCompression()
+        if durable {
+            scheduleCompaction()
+            scheduleStorageCompression()
+        }
     }
     private func scheduleMemoryReclamation(entries: Int) {
         guard entries >= 100_000, !stopped, !memoryReclamationQueued else { return }
@@ -438,7 +596,7 @@ public final class ResidentIndex {
         }
     }
     private func scheduleCompaction() {
-        guard backgroundWork, !stopped, !deviceRebaseInProgress, compactionID == nil, storageCompressionID == nil, let snapshot = current,
+        guard !installingMaintenance, bufferedBase == nil, backgroundWork, !stopped, !deviceRebaseInProgress, compactionID == nil, storageCompressionID == nil, let snapshot = current,
               snapshot.manifest.usesMappedBase, snapshot.identities != nil, CompactionPolicy.shouldPrepare(snapshot.manifest),
               lastCompactionAttempt != snapshot.manifest.token else { return }
         guard let writer else { return }
@@ -460,13 +618,16 @@ public final class ResidentIndex {
                 writer.deltaPackBoundary = nil
                 self.updateInfo { $0.compacting = false }
                 do {
+                    self.installingMaintenance = true
+                    defer { self.installingMaintenance = false }
+                    try self.persistBuffered()
                     if let installed = try writer.installCompactionState(result.get()), let latest = self.current {
                         if let restored = installed.restored, let snapshot = restored.mappedSnapshot {
                             self.tree?.entries = restored.tree.entries
-                            self.publish(try snapshot.repacked(preservingRowsOf: latest))
+                            self.publish(try snapshot.repacked(preservingRowsOf: latest), updatesRecovery: false)
                         } else {
                             self.publish(PagedFileIndexSnapshot(manifest: installed.manifest, pages: latest.pages,
-                                memoryUpdate: latest.memoryUpdate, identities: latest.identities))
+                                memoryUpdate: latest.memoryUpdate, identities: latest.identities), updatesRecovery: false)
                         }
                     }
                     self.updateInfo { $0.maintenanceError = nil }
@@ -484,7 +645,7 @@ public final class ResidentIndex {
     /// idle task per immutable base, mutually exclusive with full compaction.
     /// A per-task token prevents stopped residents from starting delayed I/O.
     private func scheduleStorageCompression() {
-        guard backgroundWork, !stopped, !deviceRebaseInProgress, compactionID == nil,
+        guard !installingMaintenance, bufferedBase == nil, backgroundWork, !stopped, !deviceRebaseInProgress, compactionID == nil,
               storageCompressionID == nil, let snapshot = current, snapshot.identities != nil,
               let writer, lastStorageCompressionAttempt != snapshot.manifest.segment,
               PreparedStorageCompression.eligible(snapshot.manifest, directory: writer.canonical) else { return }
@@ -501,10 +662,13 @@ public final class ResidentIndex {
                 guard let self, !self.stopped, self.storageCompressionID == id, let writer = self.writer else { return }
                 self.storageCompressionID = nil; self.storageCompressionControl = nil
                 do {
+                    self.installingMaintenance = true
+                    defer { self.installingMaintenance = false }
+                    try self.persistBuffered()
                     if let prepared = try result.get(), let installed = try writer.installStorageCompression(prepared),
                        let restored = installed.restored, let snapshot = restored.mappedSnapshot, let latest = self.current {
                         self.tree?.entries = restored.tree.entries
-                        self.publish(try snapshot.repacked(preservingRowsOf: latest))
+                        self.publish(try snapshot.repacked(preservingRowsOf: latest), updatesRecovery: false)
                         self.scheduleMemoryReclamation(entries: snapshot.count)
                     }
                     self.updateInfo { $0.compressingStorage = false }
@@ -537,41 +701,89 @@ public final class ResidentIndex {
         } catch { updateInfo { $0.maintenanceError = String(describing: error) } }
     }
     private func startWatcher(binding supplied: RootBinding? = nil, since: UInt64? = nil, perDevice: Bool = true,
+                              volumeScope suppliedScope: VolumeEventScope? = nil,
                               volumeCheckpoint: VolumeEventCheckpoint? = nil) throws {
-        watcher?.stop(); watcher = nil; volumeWatcher?.stop(); volumeWatcher = nil
-        directoryHistoryWatcher?.stop(); directoryHistoryWatcher = nil
         let active = try supplied ?? RootBinding.capture(root), epoch = UUID()
-        volumeScope = usesVolumeEvents ? try VolumeEventScope.capture(root: root, storage: writer!.storage) : nil
-        hostScope = perDevice || usesVolumeEvents ? nil : try? HostEventScope.capture(root: root, storage: writer!.storage)
+        let capturedScope = usesVolumeEvents ? try suppliedScope ?? VolumeEventScope.capture(root: root, storage: writer!.storage) : nil
+        let nextHostScope = perDevice || usesVolumeEvents ? nil : try? HostEventScope.capture(root: root, storage: writer!.storage)
         let cutoff = Date().timeIntervalSince1970
         let boundary = usesVolumeEvents ? 0 : perDevice ? (since ?? max(deviceBoundary(active, before: cutoff), binding == active ? pendingID : 0)) :
-            (hostScope == nil ? 0 : since ?? FSEventsGetCurrentEventId())
+            (nextHostScope == nil ? 0 : since ?? FSEventsGetCurrentEventId())
         guard boundary < UInt64.max else { throw invalidIndex("invalid event boundary") }
+        if let capturedScope {
+            // Construct the replacement volume streams BEFORE tearing down the live
+            // watcher. If a transient mount disappears during stream startup, the old
+            // watcher stays healthy so repairVolumeTopology can retry without a full scan.
+            let stageLock = NSLock()
+            var promoted = false
+            var staged: [[FileEvent]] = []
+            try hooks.beforeVolumeWatcherStart?()
+            let isCurrent: (() -> Bool)? = volumeScope != nil ? hooks.captureTopology.map { capture in { (try? capture()) == capturedScope } } : nil
+            let newWatcher = try VolumeFileEvents(scope: capturedScope, since: volumeCheckpoint,
+                deviceHistoryBoundary: hooks.deviceHistoryBoundary, isCurrent: isCurrent) { [weak self] events in
+                stageLock.lock()
+                if !promoted {
+                    staged.append(events)
+                    stageLock.unlock()
+                    return
+                }
+                stageLock.unlock()
+                self?.receive(events, epoch: epoch)
+            }
+            watcher?.stop(); watcher = nil; volumeWatcher?.stop(); volumeWatcher = nil
+            directoryHistoryWatcher?.stop(); directoryHistoryWatcher = nil
+            volumeScope = capturedScope
+            topologyPending = false
+            pendingTopologyPaths.removeAll()
+            deferredNoBrowseMounts.removeAll()
+            topologySettledAt = 0
+            topologyCaptureFailures = 0
+            hostScope = nil
+            deviceBoundaryCutoff = nil
+            ingressLock.lock()
+            streamEpoch = epoch; incoming.removeAll(); incomingPermissionDirs.removeAll(); incomingShallow.removeAll(); incomingFull = false; incomingID = 0; drainQueued = false
+            incomingFullReasons.removeAll(); incomingTopologyChanged = false; incomingTopologyPaths.removeAll()
+            incomingVolumeIDs.removeAll()
+            incomingVolumeKeys = Set(capturedScope.volumes.compactMap { $0.binding == nil ? nil : $0.key })
+            ingressLock.unlock()
+            binding = active; pendingID = 0; watchStartID = 0; dirty.removeAll(); shallowDirty.removeAll(); full = false; self.perDevice = perDevice
+            recoveryValidated = false
+            volumeWatcher = newWatcher; volumeStart = newWatcher.startCheckpoint
+            pendingVolumeIDs = newWatcher.startCheckpoint.cursors
+            stageLock.lock()
+            promoted = true
+            let replay = staged; staged.removeAll()
+            stageLock.unlock()
+            for batch in replay { receive(batch, epoch: epoch) }
+            return
+        }
+        watcher?.stop(); watcher = nil; volumeWatcher?.stop(); volumeWatcher = nil
+        directoryHistoryWatcher?.stop(); directoryHistoryWatcher = nil
+        volumeScope = nil
+        topologyPending = false
+        pendingTopologyPaths.removeAll()
+        deferredNoBrowseMounts.removeAll()
+        topologySettledAt = 0
+        topologyCaptureFailures = 0
+        hostScope = nextHostScope
         deviceBoundaryCutoff = perDevice && !usesVolumeEvents && since == nil && boundary == 0 ? cutoff : nil
         ingressLock.lock()
-        streamEpoch = epoch; incoming.removeAll(); incomingShallow.removeAll(); incomingFull = false; incomingID = 0; drainQueued = false
+        streamEpoch = epoch; incoming.removeAll(); incomingPermissionDirs.removeAll(); incomingShallow.removeAll(); incomingFull = false; incomingID = 0; drainQueued = false
+        incomingFullReasons.removeAll(); incomingTopologyChanged = false; incomingTopologyPaths.removeAll()
         incomingVolumeIDs.removeAll()
-        incomingVolumeKeys = Set(volumeScope?.volumes.compactMap { $0.binding == nil ? nil : $0.key } ?? [])
+        incomingVolumeKeys = []
         ingressLock.unlock()
         binding = active; pendingID = boundary; watchStartID = boundary; dirty.removeAll(); shallowDirty.removeAll(); full = false; self.perDevice = perDevice
         recoveryValidated = false
         volumeStart = nil; pendingVolumeIDs.removeAll()
         // A full scan covers everything before stream creation. Replaying a conservative
         // disk-history boundary here can otherwise repeatedly redeliver the same root event.
-        if let volumeScope {
-            let watcher = try VolumeFileEvents(scope: volumeScope, since: volumeCheckpoint,
-                deviceHistoryBoundary: hooks.deviceHistoryBoundary) { [weak self] events in
-                self?.receive(events, epoch: epoch)
-            }
-            volumeWatcher = watcher; volumeStart = watcher.startCheckpoint
-            pendingVolumeIDs = watcher.startCheckpoint.cursors
-        } else {
-            watcher = try FileEvents(binding: active, since: since ?? 0, perDevice: perDevice) { [weak self] events in self?.receive(events, epoch: epoch) }
-            try retryInitialDeviceBoundary()
-            if let since {
-                directoryHistoryWatcher = try FileEvents(binding: active, since: since, perDevice: perDevice,
-                    directoryHistory: true) { [weak self] events in self?.receive(events, epoch: epoch) }
-            }
+        watcher = try FileEvents(binding: active, since: since ?? 0, perDevice: perDevice,
+            latency: 0.35, noDefer: false) { [weak self] events in self?.receive(events, epoch: epoch) }
+        try retryInitialDeviceBoundary()
+        if let since {
+            directoryHistoryWatcher = try FileEvents(binding: active, since: since, perDevice: perDevice,
+                directoryHistory: true) { [weak self] events in self?.receive(events, epoch: epoch) }
         }
     }
     private func deviceBoundary(_ binding: RootBinding, before time: TimeInterval) -> UInt64 {
@@ -582,6 +794,7 @@ public final class ResidentIndex {
     /// would add writes/waiting to a restart that needs no enumeration at all.
     private func prepareReconciliationBoundary() throws {
         if let volumeWatcher {
+            try hooks.beforeReconciliationSeed?()
             try volumeWatcher.prepareInitialBoundary(seed: hooks.journalBoundarySeed)
             volumeStart = volumeWatcher.startCheckpoint
             for (key, value) in volumeWatcher.startCheckpoint.cursors {
@@ -613,6 +826,26 @@ public final class ResidentIndex {
         // The post-start attempt may leave zero; finishReconciliation clears the
         // cutoff after its final attempt. Restarting the watcher captures a new time.
     }
+    /// Resolve the logical repair scopes for an event. Live single-directory events
+    /// on `/System/Volumes/Data` itself must not fan out into firmlinks (`/Users`,
+    /// `/Library`, `/Applications`, `/private`, `/opt`). Recursive root events on
+    /// `/System/Volumes/Data` collapse to `"/"` so they run once via background
+    /// reconciliation (with `PreservedReconcilePlan`) instead of synchronously
+    /// refreshing all six firmlinks in `dirty` before `begin-full`. Plain offline
+    /// directory-history events (`scansChildrenOnly`) still expand firmlinks.
+    static func eventRepairScopes(for event: FileEvent, root: String) -> [String] {
+        var eventPath = event.path
+        while eventPath.count > 1 && eventPath.hasSuffix("/") { eventPath.removeLast() }
+        let isLiveSingleDirectoryEvent = !event.directoryHistory &&
+            (event.scansRootChildrenOnly || event.isDirectoryPermissionEvent)
+        if root == "/", event.volumeKey != nil, !isLiveSingleDirectoryEvent, !event.scansChildrenOnly,
+           eventPath == root || eventPath == WholeDiskLayout.dataPrefix {
+            return [root]
+        }
+        return root == "/" && event.volumeKey != nil && !isLiveSingleDirectoryEvent ?
+            VolumeEventScope.repairPaths(mount: eventPath, root: root) :
+            [root == "/" ? WholeDiskLayout.logicalPath(eventPath) : eventPath]
+    }
     // Also used by deterministic dropped-event tests; production receives only OS callbacks.
     func receive(_ events: [FileEvent], epoch: UUID? = nil) {
         if hooks.suppressNativeEvents && epoch != nil { return }
@@ -622,12 +855,48 @@ public final class ResidentIndex {
         ingressLock.lock()
         guard epoch == nil || epoch == streamEpoch else { ingressLock.unlock(); return }
         for event in events {
-            if event.requiresFullScan { incomingFull = true }
+            if event.validatesReadOnlyMounts { incomingTopologyChanged = true }
+            var reasons = Self.fullScanReasons(flags: event.flags)
+            if event.mappingFailure != nil {
+                reasons.remove("user-dropped-events"); reasons.insert("event-path-mapping-failed")
+            }
+            if !reasons.isEmpty || event.flags & UInt32(kFSEventStreamEventFlagMount | kFSEventStreamEventFlagUnmount) != 0 {
+                var detail = ["time": String(Date().timeIntervalSince1970), "stage": "event",
+                    "path": String(event.path.prefix(512)), "flags": String(event.flags), "id": String(event.id),
+                    "stream": event.volumeKey ?? "host", "detail": reasons.sorted().joined(separator: ",")]
+                if let raw = event.mappingFailure { detail["rawPath"] = raw }
+                incomingDiagnostics.append(detail)
+                if incomingDiagnostics.count > 32 { incomingDiagnostics.removeFirst(incomingDiagnostics.count - 32) }
+            }
+            if !reasons.isEmpty { incomingFull = true; incomingFullReasons.formUnion(reasons) }
+            if event.flags & UInt32(kFSEventStreamEventFlagMount | kFSEventStreamEventFlagUnmount) != 0 {
+                // A mount outside the indexed inventory is not evidence that
+                // every indexed file changed. Validate inventory on our queue.
+                incomingTopologyChanged = true
+                var mountPath = root == "/" ? WholeDiskLayout.logicalPath(event.path) : event.path
+                while mountPath.count > 1 && mountPath.hasSuffix("/") { mountPath.removeLast() }
+                if mountPath != root, inside(mountPath, root),
+                   !eventExclusions.contains(where: { inside(mountPath, $0) }) {
+                    incomingTopologyPaths.insert(mountPath)
+                }
+            }
             if let key = event.volumeKey {
-                if !incomingVolumeKeys.contains(key) { incomingFull = true }
+                if !incomingVolumeKeys.contains(key) {
+                    incomingFull = true; incomingFullReasons.insert("unknown-volume-event")
+                    incomingDiagnostics.append(["time": String(Date().timeIntervalSince1970), "stage": "event",
+                        "path": String(event.path.prefix(512)), "flags": String(event.flags), "id": String(event.id),
+                        "stream": key, "detail": "unknown-volume-event"])
+                    if incomingDiagnostics.count > 32 { incomingDiagnostics.removeFirst(incomingDiagnostics.count - 32) }
+                }
                 else if !event.historyDone {
                     if event.id < UInt64.max { incomingVolumeIDs[key] = max(incomingVolumeIDs[key] ?? 0, event.id) }
-                    else { incomingFull = true }
+                    else {
+                        incomingFull = true; incomingFullReasons.insert("invalid-event-id")
+                        incomingDiagnostics.append(["time": String(Date().timeIntervalSince1970), "stage": "event",
+                            "path": String(event.path.prefix(512)), "flags": String(event.flags), "id": String(event.id),
+                            "stream": key, "detail": "invalid-event-id"])
+                        if incomingDiagnostics.count > 32 { incomingDiagnostics.removeFirst(incomingDiagnostics.count - 32) }
+                    }
                 }
             } else if !usesVolumeEvents && !event.historyDone && event.id < UInt64.max {
                 incomingID = max(incomingID, event.id)
@@ -635,13 +904,11 @@ public final class ResidentIndex {
             // FSEvents.h defines HistoryDone as a replay sentinel, but does not
             // promise its ID is a durable applied-event boundary. Only actual
             // event callbacks advance cursors; the sentinel releases the waiter.
-            if !event.historyDone && !event.requiresFullScan {
-                // A coalesced Data-volume ancestor event covers firmlink children
-                // outside its physical prefix. Repair their logical paths as well.
-                let scopes = root == "/" && event.volumeKey != nil ?
-                    VolumeEventScope.repairPaths(mount: event.path, root: root) :
-                    [root == "/" ? WholeDiskLayout.logicalPath(event.path) : event.path]
-                for var path in scopes {
+            // Pure xattr/FinderInfo/owner events on regular files do not change
+            // any indexed field, so skip enqueueing them after advancing cursors.
+            if !event.historyDone && !event.requiresFullScan && !event.validatesReadOnlyMounts &&
+               !event.isIgnoredFileMetadataEvent {
+                for var path in Self.eventRepairScopes(for: event, root: root) {
                     if path.hasPrefix("/System/Volumes/Data/"), !inside(path, root) { path = String(path.dropFirst(20)) }
                     while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
                     // Own index writes must not fill the bounded inbox and force a sweep.
@@ -649,20 +916,27 @@ public final class ResidentIndex {
                         // A typed root-directory event describes that directory,
                         // not every descendant. Root identity is checked again
                         // before publication; dropped/coalesced events stay recursive.
-                        if event.scansChildrenOnly || (path == root && event.scansRootChildrenOnly) { incomingShallow.insert(path) }
-                        else { incoming[path, default: 0] |= event.flags }
+                        if event.scansChildrenOnly || event.scansRootChildrenOnly { incomingShallow.insert(path) }
+                        else if event.isDirectoryPermissionEvent && incoming[path] == nil { incomingPermissionDirs.insert(path) }
+                        else { incomingPermissionDirs.remove(path); incoming[path, default: 0] |= event.flags }
                     }
                 }
             }
-            if incoming.count + incomingShallow.count > 4096 {
+            if incoming.count + incomingPermissionDirs.count + incomingShallow.count > 4096 {
                 // A burst in one subtree needs one recursive repair, not a disk sweep.
                 // Shallow events may safely widen to recursive scopes here.
-                if let scopes = compactEventPaths(Set(incoming.keys).union(incomingShallow), root: root) {
+                let combined = Set(incoming.keys).union(incomingPermissionDirs).union(incomingShallow)
+                if let scopes = compactEventPaths(combined, root: root) {
                     incoming = Dictionary(uniqueKeysWithValues: scopes.map { ($0, UInt32(0)) })
+                    incomingPermissionDirs.removeAll(keepingCapacity: true)
                     incomingShallow.removeAll(keepingCapacity: true)
                 } else {
                     incomingFull = true
-                    incoming.removeAll(keepingCapacity: true); incomingShallow.removeAll(keepingCapacity: true)
+                    incomingFullReasons.insert("event-inbox-overflow")
+                    incomingDiagnostics.append(["time": String(Date().timeIntervalSince1970), "stage": "event",
+                        "path": root, "flags": "0", "id": "0", "stream": "inbox", "detail": "event-inbox-overflow"])
+                    if incomingDiagnostics.count > 32 { incomingDiagnostics.removeFirst(incomingDiagnostics.count - 32) }
+                    incoming.removeAll(keepingCapacity: true); incomingPermissionDirs.removeAll(keepingCapacity: true); incomingShallow.removeAll(keepingCapacity: true)
                 }
             }
         }
@@ -673,20 +947,52 @@ public final class ResidentIndex {
     }
     private func drainInbox(scheduleWork: Bool = true) {
         ingressLock.lock()
-        let events = incoming, shallow = incomingShallow, force = incomingFull, id = incomingID, volumeIDs = incomingVolumeIDs
+        let events = incoming, permissionDirs = incomingPermissionDirs, shallow = incomingShallow
+        let force = incomingFull, id = incomingID, volumeIDs = incomingVolumeIDs
+        let reasons = incomingFullReasons, topology = incomingTopologyChanged
+        let topologyPaths = incomingTopologyPaths; incomingTopologyPaths.removeAll(keepingCapacity: true)
+        let diagnostics = incomingDiagnostics; incomingDiagnostics.removeAll(keepingCapacity: true)
+        incomingFullReasons.removeAll(); incomingTopologyChanged = false
+        incomingPermissionDirs.removeAll(keepingCapacity: true)
         incomingShallow.removeAll(keepingCapacity: true)
         incoming.removeAll(keepingCapacity: true); incomingFull = false; incomingID = 0; drainQueued = false
         incomingVolumeIDs.removeAll(keepingCapacity: true)
         ingressLock.unlock()
         guard !stopped, let tree else { return }
-        if force || !events.isEmpty || !shallow.isEmpty { verifiedDeletionPaths = nil }
+        if !diagnostics.isEmpty {
+            updateInfo {
+                var events = $0.repairEvents ?? []
+                for item in diagnostics { events = Self.appendingRepairEvent(item, to: events) }
+                $0.repairEvents = events
+            }
+        }
+        if !topologyPaths.isEmpty { pendingTopologyPaths.formUnion(topologyPaths) }
+        if topology {
+            topologyPending = true
+            // Let rapid macOS mount/unmount bursts (e.g. Software Update's ~1.2s
+            // mnt1 + tmp-mount sequence) settle before capturing topology / restarting streams.
+            let settleMs: Double = persistenceSeconds >= 10 ? 1_500 : 250
+            topologySettledAt = max(topologySettledAt, monotonicMilliseconds() + settleMs)
+        }
+        pendingFullReasons.formUnion(reasons)
+        if force || !events.isEmpty || !permissionDirs.isEmpty || !shallow.isEmpty { verifiedDeletionPaths = nil }
         if reconciliationID != nil && force { reconciliationInvalidated = true }
         if perDevice || hostScope != nil { pendingID = max(pendingID, id) }; full = full || force
         for (key, id) in volumeIDs { pendingVolumeIDs[key] = max(pendingVolumeIDs[key] ?? 0, id) }
-        for rawPath in events.keys {
+        var recursivePaths = Array(events.keys)
+        var shallowPaths = shallow
+        // For xattr/chown directory events, recurse only when that directory itself
+        // or a direct child had a read/permission error. Changing xattr/owner on an
+        // already-readable parent cannot unlock an unrelated deeply nested 0o000 subtree.
+        for rawPath in permissionDirs {
+            guard let path = tree.normalizedEventPath(rawPath) else { continue }
+            if tree.hasDirectOrSelfUncertainty(path) { recursivePaths.append(path) }
+            else { shallowPaths.insert(path) }
+        }
+        for rawPath in recursivePaths {
             if let path = tree.normalizedEventPath(rawPath) {
                 if path == root {
-                    full = true
+                    requireFullScan("recursive-root-event")
                     if reconciliationID != nil { reconciliationInvalidated = true }
                 } else {
                     // Keep precise work even while an unknown-history repair is
@@ -703,10 +1009,10 @@ public final class ResidentIndex {
             }
             if dirty.count > 4096 {
                 if let scopes = compactEventPaths(dirty, root: root) { dirty = scopes }
-                else { full = true; dirty.removeAll() }
+                else { requireFullScan("dirty-path-overflow"); dirty.removeAll() }
             }
         }
-        for rawPath in shallow {
+        for rawPath in shallowPaths {
             if let path = tree.normalizedEventPath(rawPath) {
                 shallowDirty.insert(path)
                 // Root metadata and coalesced directory events can arrive during
@@ -715,8 +1021,13 @@ public final class ResidentIndex {
                 if reconciliationID != nil && !reconciliationInvalidated {
                     reconciliationShallowPaths.insert(path)
                     if reconciliationShallowPaths.count + reconciliationPaths.count > 4096 {
-                        reconciliationInvalidated = true
-                        reconciliationShallowPaths.removeAll()
+                        if let scopes = compactEventPaths(reconciliationPaths.union(reconciliationShallowPaths), root: root) {
+                            reconciliationPaths = scopes
+                            reconciliationShallowPaths.removeAll(keepingCapacity: true)
+                        } else {
+                            reconciliationInvalidated = true
+                            reconciliationShallowPaths.removeAll()
+                        }
                     }
                 }
             }
@@ -724,11 +1035,30 @@ public final class ResidentIndex {
         if dirty.count + shallowDirty.count > 4096 {
             if let scopes = compactEventPaths(dirty.union(shallowDirty), root: root) {
                 dirty = scopes; shallowDirty.removeAll()
-            } else { full = true; dirty.removeAll(); shallowDirty.removeAll() }
+            } else { requireFullScan("dirty-path-overflow"); dirty.removeAll(); shallowDirty.removeAll() }
         }
         if full { recoveryValidated = false }
         // Ignored own-storage events must not cause a checkpoint-write/event feedback loop.
-        if scheduleWork && (full || !dirty.isEmpty || !shallowDirty.isEmpty) { schedule() }
+        if scheduleWork && (full || topologyPending || !dirty.isEmpty || !shallowDirty.isEmpty) {
+            // Keep first update after idle snappy (0.25s), coalesce sustained
+            // background churn into 1.0s windows, and wait for topology storms to settle.
+            let now = monotonicMilliseconds()
+            let onlyDeferredWork = topologyPending && now < topologySettledAt &&
+                !dirty.contains(where: { !isDeferredDuringTopologySettle($0) }) &&
+                !shallowDirty.contains(where: { !isDeferredDuringTopologySettle($0) })
+            let delay: Double
+            if full {
+                delay = topologyPending ? max(0.25, (topologySettledAt - now) / 1000) : 0.25
+            } else if (dirty.isEmpty && shallowDirty.isEmpty && topologyPending) || onlyDeferredWork {
+                delay = max(0.05, (topologySettledAt - now) / 1000)
+            } else if !topologyPending && persistenceSeconds >= 10 &&
+               lastFlushAt > 0 && now - lastFlushAt < 2_000 {
+                delay = 1.0
+            } else {
+                delay = 0.25
+            }
+            schedule(delay: delay)
+        }
     }
     private func schedule(delay: Double = 0.25) {
         updateInfo { $0.pendingPaths = full ? 1 : dirty.count + shallowDirty.count; $0.state = "pending" }
@@ -737,29 +1067,189 @@ public final class ResidentIndex {
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.flush() }
     }
     private func validateRoot() throws {
-        var info = stat()
-        guard lstat(root, &info) == 0 else { throw posixError("Read watched root") }
-        guard info.st_mode & S_IFMT == S_IFDIR else { throw invalidIndex("watched root is no longer a directory") }
-        if let binding {
-            guard ObjectObservation(info) == binding.object,
-                  let uuid = FSEventsCopyUUIDForDevice(info.st_dev),
-                  CFUUIDCreateString(nil, uuid)! as String == binding.journalUUID else { throw invalidIndex("watched root or event database changed") }
+        do {
+            var info = stat()
+            guard lstat(root, &info) == 0 else { throw posixError("Read watched root") }
+            guard info.st_mode & S_IFMT == S_IFDIR else { throw invalidIndex("watched root is no longer a directory") }
+            if let binding {
+                guard ObjectObservation(info) == binding.object else {
+                    throw invalidIndex("watched root object changed: device \(binding.device) -> \(info.st_dev), inode \(binding.object.inode) -> \(info.st_ino)")
+                }
+                guard let uuid = FSEventsCopyUUIDForDevice(info.st_dev) else { throw invalidIndex("watched root event journal is unavailable") }
+                let currentUUID = CFUUIDCreateString(nil, uuid)! as String
+                guard currentUUID == binding.journalUUID else {
+                    throw invalidIndex("watched root event journal changed: \(binding.journalUUID) -> \(currentUUID)")
+                }
+            }
+        } catch {
+            updateInfo { $0.lastRootValidationFailure = String(describing: error) }
+            throw error
         }
     }
+
+    /// Restart only after every retained volume can replay from its durable
+    /// cursor. New/replaced volumes are scanned from pre-stream boundaries.
+    /// A crash before publication still sees the old inventory and repairs it.
+    private func repairVolumeTopology() throws -> Bool {
+        topologyPending = false
+        guard let old = volumeScope, let writer else { return false }
+        let next: VolumeEventScope
+        do {
+            next = try hooks.captureTopology?() ?? VolumeEventScope.capture(root: root, storage: writer.storage)
+        } catch {
+            topologyCaptureFailures += 1
+            recordRepair("topology-capture-retry", String(describing: error), fields: ["attempt": String(topologyCaptureFailures)])
+            // Keep the existing streams and dirty paths alive during transient
+            // mount disappearance. Bounded retries yield to incoming callbacks.
+            if topologyCaptureFailures < 3, !full, volumeWatcher != nil {
+                topologyPending = true
+                topologySettledAt = monotonicMilliseconds() + (persistenceSeconds >= 10 ? 1_000 : 250)
+                return true
+            }
+            throw error
+        }
+        let runtimeRepairs = volumeWatcher?.readOnlyRepairPaths() ?? []
+        if old == next, runtimeRepairs.isEmpty {
+            topologyCaptureFailures = 0
+            topologySettledAt = 0
+            pendingTopologyPaths.removeAll()
+            deferredNoBrowseMounts.removeAll()
+            updateInfo { $0.ignoredTopologyEvents = ($0.ignoredTopologyEvents ?? 0) + 1 }
+            return true
+        }
+        guard !full, reconciliationID == nil, recoveryValidated else {
+            recordRepair("topology-fallback", "history is not validated or reconciliation is pending")
+            return false
+        }
+        // Hidden `MNT_DONTBROWSE` mounts (such as MobileSoftwareUpdate's ~11s
+        // `/Volumes/msu-target-*` system-volume snapshots) frequently unmount seconds
+        // later. Give newly-appeared hidden mounts one stabilization window before
+        // indexing 450k temporary files and rewriting durable state.
+        let addedVolumes = next.volumes.filter { candidate in !old.volumes.contains(where: { $0.mount == candidate.mount }) }
+        let removedOrChangedOld = old.volumes.filter { !next.volumes.contains($0) }
+        let noBrowseSettleMs = hooks.noBrowseSettleMilliseconds ?? (persistenceSeconds >= 10 ? 15_000 : 0)
+        if noBrowseSettleMs > 0, !addedVolumes.isEmpty, removedOrChangedOld.isEmpty, runtimeRepairs.isEmpty,
+           addedVolumes.allSatisfy({ hooks.isNoBrowseMount?($0.mount) ?? Self.isNoBrowseMount($0.mount) }),
+           !addedVolumes.allSatisfy({ deferredNoBrowseMounts.contains($0.mount) }) {
+            for vol in addedVolumes {
+                deferredNoBrowseMounts.insert(vol.mount)
+                let logical = root == "/" ? WholeDiskLayout.logicalPath(vol.mount) : vol.mount
+                if logical != root, inside(logical, root) { pendingTopologyPaths.insert(logical) }
+            }
+            topologyPending = true
+            topologySettledAt = monotonicMilliseconds() + noBrowseSettleMs
+            recordRepair("topology-nobrowse-defer", addedVolumes.map(\.mount).joined(separator: ", "))
+            return true
+        }
+        try persistBuffered(forTopologyTransition: true)
+        try persistPendingCheckpoint(forTopologyTransition: true)
+        guard let saved = try writer.recoveryHeader()?.volumeCheckpoint, saved.scope == old else {
+            recordRepair("topology-fallback", "durable inventory differs from active streams")
+            return false
+        }
+        var boundaries = next.boundaries(using: hooks.deviceHistoryBoundary)
+        // Freshly mounted journaled volumes can initially return a 0 time boundary.
+        // Try seeding once before falling back to a whole-disk reconciliation.
+        if let seed = hooks.journalBoundarySeed {
+            for volume in next.volumes where volume.binding != nil && !old.volumes.contains(volume) && boundaries[volume.key] == 0 {
+                let value = seed(volume.binding!, next.storage)
+                if value > 0 && value < UInt64.max { boundaries[volume.key] = value }
+            }
+        }
+        guard let plan = saved.transitioning(to: next, boundaries: boundaries,
+                                              additionalRepairs: runtimeRepairs,
+                                              ceilings: next.cursorCeilings()) else {
+            let changes = old.volumes.filter { !next.volumes.contains($0) }.map { "old:\($0.mount) journal=\($0.journalUUID ?? "nil")" } +
+                next.volumes.filter { !old.volumes.contains($0) }.map { "new:\($0.mount) journal=\($0.journalUUID ?? "nil")" }
+            recordRepair("topology-fallback", "no safe transition: " + changes.joined(separator: "; "),
+                fields: ["boundaries": String(describing: boundaries)])
+            return false
+        }
+        let checkpoint = plan.checkpoint, scopes = plan.paths
+        let retainedPaths = dirty, retainedShallow = shallowDirty
+        let previousWatcher = volumeWatcher
+        do {
+            try startWatcher(perDevice: false, volumeScope: next, volumeCheckpoint: checkpoint)
+        } catch {
+            // Because startWatcher keeps the old volumeWatcher alive on failure,
+            // a transient mount flicker during stream startup can retry without a full scan.
+            if String(describing: error).contains("mounted volume scope changed while starting streams") {
+                topologyCaptureFailures += 1
+                recordRepair("topology-stream-retry", String(describing: error), fields: ["attempt": String(topologyCaptureFailures)])
+                if topologyCaptureFailures < 3, !full, volumeWatcher != nil {
+                    topologyPending = true
+                    topologySettledAt = monotonicMilliseconds() + (persistenceSeconds >= 10 ? 1_500 : 250)
+                    return true
+                }
+            }
+            throw error
+        }
+        guard volumeScope == next, let watcher = volumeWatcher, watcher.waitForHistory() else {
+            throw invalidIndex("volume transition history is unavailable")
+        }
+        watcher.flushPendingEvents(); watcher.finishDirectoryHistory()
+        drainInbox(scheduleWork: false)
+        let scopeStillCurrent = hooks.captureTopology.map { (try? $0()) == next } ?? next.isCurrent()
+        guard !full, scopeStillCurrent else {
+            throw invalidIndex("volume inventory changed during scoped repair")
+        }
+        topologyPending = false
+        pendingTopologyPaths.removeAll()
+        deferredNoBrowseMounts.formIntersection(Set(next.volumes.map(\.mount)))
+        if let previousWatcher { watcher.inheritReadOnlyCoverage(from: previousWatcher) }
+        dirty.formUnion(retainedPaths); dirty.formUnion(scopes)
+        // Unjournaled writable volumes still need gap coverage when streams
+        // restart. Only continuously verified static volumes may skip it.
+        dirty.formUnion(previousWatcher?.readOnlyRepairPaths() ?? [])
+        dirty.formUnion(watcher.periodicRepairPaths())
+        shallowDirty.formUnion(retainedShallow)
+        // The ensuing serialized refresh covers every new volume before any
+        // new inventory/cursor is acknowledged by the writer.
+        recoveryValidated = true
+        updateInfo {
+            $0.scopedVolumeRepairs = ($0.scopedVolumeRepairs ?? 0) + 1
+            $0.lastRepairScopes = scopes.sorted()
+        }
+        return true
+    }
+
     private func reconcile() throws {
         guard let writer else { return }
         try validateRoot()
         guard reconciliationID == nil else { full = true; return }
         try prepareReconciliationBoundary()
+        topologyCaptureFailures = 0
+        topologySettledAt = 0
+        let reasons = pendingFullReasons.isEmpty ? [current == nil ? "initial-index" : "startup-history-unavailable"] : pendingFullReasons.sorted()
+        pendingFullReasons.removeAll()
+        updateInfo {
+            $0.fullScanAttempts = ($0.fullScanAttempts ?? 0) + 1
+            $0.lastFullScanReason = reasons.joined(separator: ", ")
+            $0.fullScanReasons = $0.fullScanReasons ?? [:]
+            for reason in reasons { $0.fullScanReasons![reason, default: 0] += 1 }
+            $0.lastRepairScopes = [root]
+        }
+        recordRepair("begin-full", reasons.joined(separator: ", "))
         let began = monotonicMilliseconds()
-        if backgroundWork, tree != nil, identityBinding?.preservesIdentity(binding!) == true {
+        if backgroundWork, let priorTree = tree, identityBinding?.preservesIdentity(binding!) == true {
             let id = UUID(), root = root, storage = writer.storage, limit = limit, strict = strict
-            let reference = tree!.entries, hook = hooks.backgroundScanned
+            let reference = priorTree.entries, hook = hooks.backgroundScanned
+            let allowPreservation = !forceReconcile &&
+                !reasons.contains("scan-invalidated-by-events") &&
+                !reasons.contains("update-or-scan-failed") &&
+                !reasons.contains("periodic-unjournaled-root")
+            let preservedPlan: PreservedReconcilePlan = allowPreservation ?
+                PreservedReconcilePlan.capture(root: root, prior: priorTree,
+                    validatedReadOnlyMounts: volumeWatcher?.validatedReadOnlyMounts() ?? [],
+                    limit: limit) : .empty
+            let scanLimit = max(1, limit - preservedPlan.nodeCount)
+            let scanExclusions = preservedPlan.paths
             reconciliationID = id; reconciliationPaths.removeAll(); reconciliationShallowPaths.removeAll(); reconciliationInvalidated = false
             updateInfo { $0.reconciling = true; $0.scannedEntries = 0; $0.state = "watching" }
             scanQueue.async { [weak self] in
-                let result = Result { try DirectoryIndexer.referencedScan(root: root, excluding: storage, limit: limit,
-                    strict: strict, reference: reference, progress: { [weak self] count in self?.updateInfo { $0.scannedEntries = count } }) }
+                let result = Result { try DirectoryIndexer.referencedScan(root: root, excluding: storage, limit: scanLimit,
+                    strict: strict, reference: reference, additionalExclusions: scanExclusions,
+                    progress: { [weak self] count in self?.updateInfo { $0.scannedEntries = count } }) }
                 let scannedAt = monotonicMilliseconds()
                 hook?()
                 self?.queue.async { [weak self] in
@@ -776,13 +1266,13 @@ public final class ResidentIndex {
                         }
                     }
                     if invalidated {
-                        self.full = true; self.schedule()
+                        self.requireFullScan("scan-invalidated-by-events"); self.schedule()
                         return
                     }
                     do {
                         try self.finishReconciliation(.referenced(result.get()), began: began, scannedAt: scannedAt,
-                            replaying: paths, shallowDirectories: shallow)
-                        if self.full || !self.dirty.isEmpty || !self.shallowDirty.isEmpty { self.schedule() }
+                            replaying: paths, shallowDirectories: shallow, preserved: preservedPlan)
+                        if self.full || self.topologyPending || !self.dirty.isEmpty || !self.shallowDirty.isEmpty { self.schedule() }
                     } catch { self.retryReconciliation(error) }
                 }
             }
@@ -801,10 +1291,18 @@ public final class ResidentIndex {
         try finishReconciliation(.full(scanned), began: began, scannedAt: scannedAt)
     }
     private func finishReconciliation(_ scan: DirectoryScan, began: Double, scannedAt: Double,
-                                      replaying paths: Set<String> = [], shallowDirectories: Set<String> = []) throws {
+                                      replaying paths: Set<String> = [], shallowDirectories: Set<String> = [],
+                                      preserved: PreservedReconcilePlan = .empty) throws {
+        try persistBuffered()
         guard let writer else { return }
         let scanned = scan.summary
         guard scanned.root == root else { throw invalidIndex("watched root resolved to a different path") }
+        if !preserved.isEmpty {
+            guard preserved.verify(validatedReadOnlyMounts: volumeWatcher?.validatedReadOnlyMounts() ?? [],
+                replayedPaths: paths, shallowDirectories: shallowDirectories) else {
+                throw invalidIndex("preserved immutable subtree changed during reconciliation")
+            }
+        }
         if perDevice && scan.containsDevice(otherThan: binding!.object.device) {
             // A single device cursor cannot cover nested mounts. Restart host monitoring
             // BEFORE rescanning; persist identities but no resumable device cursor.
@@ -815,6 +1313,9 @@ public final class ResidentIndex {
         try retryInitialDeviceBoundary()
         deviceBoundaryCutoff = nil
         let prior = identityBinding?.preservesIdentity(binding!) == true ? tree : nil
+        if !preserved.isEmpty {
+            guard prior != nil else { throw invalidIndex("preserved reconciliation requires prior tree") }
+        }
         if prior == nil, paths.isEmpty, shallowDirectories.isEmpty {
             guard case .full(let initial) = scan else { throw invalidIndex("reference scan identity changed") }
             let source = try CanonicalMappedBaseSource(initial: initial)
@@ -851,13 +1352,15 @@ public final class ResidentIndex {
         var canonicalNodes: [UInt64] = []
         if canonical != nil { canonicalNodes.reserveCapacity(scanned.count) }
         let coordinatePlan = prior.map {
-            ReconciliationDeltaBatch.prefersCoordinates(scan, previousCount: $0.entries.count)
+            ReconciliationDeltaBatch.prefersCoordinates(scan, previousCount: $0.entries.count,
+                preservedCount: preserved.nodeCount)
         } ?? false
         hooks.reconciliationPlanChosen?(coordinatePlan)
         var replacement: IncrementalTree
         if let prior {
             replacement = try IncrementalTree(reconciling: scan, previous: prior,
-                captureChangedPaths: !coordinatePlan, changeBudget: hooks.changeCaptureBudget)
+                captureChangedPaths: !coordinatePlan, changeBudget: hooks.changeCaptureBudget,
+                preservedSubtrees: preserved.paths, preservedNodeCount: preserved.nodeCount)
         }
         else {
             replacement = IncrementalTree(canonical!.scanned, storage: writer.storage,
@@ -916,15 +1419,25 @@ public final class ResidentIndex {
             // Keep the new scan's coverage/uncertainty bookkeeping independently.
             if let prior { replacement.entries = prior.entries }
         }
-        finishCommittedReconciliation(&replacement, scanned: scanned, position: position, began: began, writer: writer)
+        finishCommittedReconciliation(&replacement, scanned: scanned, position: position, began: began,
+            writer: writer, preservedCount: preserved.nodeCount)
     }
     private func finishCommittedReconciliation(_ replacement: inout IncrementalTree, scanned: ScanSummary,
-                                               position: RecoveryPosition, began: Double, writer: IndexWriter) {
+                                               position: RecoveryPosition, began: Double, writer: IndexWriter,
+                                               preservedCount: Int = 0) {
+        let extra = preservedCount > 0 ? " preserved=\(preservedCount)" : ""
+        recordRepair("finish-full", "entries=\(replacement.entries.count) scanned=\(scanned.count)\(extra) elapsedMs=\(monotonicMilliseconds() - began)")
         installCommittedTree(&replacement)
         identityBinding = binding; lastFullScan = position.lastFullScan
         recoveryValidated = true
-        let reclamation = writer.collectGarbage()
+        repairFailureStreak = 0
+        volumeWatcher?.updateReadOnlyCoverage(replacement)
+        timer?.schedule(deadline: .now() + reconcileInterval, repeating: reconcileInterval)
+        let reclamation = writer.lastWrite?.reclamation ?? writer.collectGarbage()
+        durableEventIDState = position.eventID
+        durableVolumeCheckpointState = position.volumeCheckpoint
         updateInfo {
+            $0.storageReclamationPasses = UInt64(writer.reclamationPasses)
             $0.reclamation = reclamation
             $0.fullScans += 1; $0.lastInspectedEntries = scanned.count
             $0.workingSetRelocations = 0
@@ -938,9 +1451,166 @@ public final class ResidentIndex {
         migrateLegacyIndexIfNeeded()
         scheduleMemoryReclamation(entries: scanned.count)
     }
+    /// Publish a transient query generation. Its token never reaches the writer.
+    /// Returns true when the buffer reached capacity and should flush immediately.
+    private func buffer(_ replacement: inout IncrementalTree, changes: ReconciliationDeltaBatch,
+                        position: RecoveryPosition) throws -> Bool {
+        guard let previous = current, let durable = durableSnapshot, let tree,
+              var ids = try previous.identities?.applying(changes, root: root, entries: replacement.entries) else {
+            throw invalidIndex("buffered update requires verified identities")
+        }
+        let candidate = try previous.applying(changes, root: root, entries: replacement.entries)
+        if bufferedBase == nil { bufferedBase = tree }
+        if replacement.requiresCoordinateChanges { bufferedCoordinates = true }
+        if !bufferedCoordinates {
+            for path in replacement.changedPaths where bufferedPaths.insert(path).inserted {
+                bufferedPathBytes += path.utf8.count
+            }
+            if bufferedPaths.count > hooks.persistencePathLimit || bufferedPathBytes > 4 * 1024 * 1024 {
+                bufferedCoordinates = true
+            }
+        }
+        if bufferedCoordinates { bufferedPaths.removeAll(); bufferedPathBytes = 0 }
+        let token = SnapshotToken()
+        ids.setToken(token)
+        let old = durable.manifest
+        let manifest = IndexManifest(formatVersion: old.formatVersion, token: token, root: root,
+            startedAt: Date(), completedAt: Date(), entryCount: replacement.entries.count,
+            coverage: replacement.coverage, segment: old.segment, segmentBytes: old.segmentBytes,
+            normalization: old.normalization, base: old.base, deltas: old.deltas)
+        let snapshot = PagedFileIndexSnapshot(manifest: manifest, pages: candidate.pages,
+            memoryUpdate: candidate.report, identities: ids)
+        bufferedPosition = position
+        replacement.entries = ids.entryTable
+        installCommittedTree(&replacement)
+        publish(snapshot, durable: false)
+        let allocatedSinceDurable = ids.nextID - (durable.identities?.nextID ?? ids.nextID)
+        let largePending = bufferedCoordinates || allocatedSinceDurable >= 16384
+        if (hooks.persistencePathLimit < 16384 && largePending) || allocatedSinceDurable >= 524_288 {
+            return true
+        }
+        if largePending, persistenceSeconds > 20, !acceleratedPersistenceScheduled {
+            acceleratedPersistenceScheduled = true
+            queue.asyncAfter(deadline: .now() + 20) { [weak self] in
+                guard let self, !self.stopped else { return }
+                self.acceleratedPersistenceScheduled = false
+                self.flushBufferedFromTimer()
+            }
+        }
+        if !persistenceScheduled {
+            persistenceScheduled = true
+            let delay = largePending ? min(persistenceSeconds, 20) : persistenceSeconds
+            queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, !self.stopped else { return }
+                self.persistenceScheduled = false
+                self.flushBufferedFromTimer()
+            }
+        }
+        return false
+    }
+
+    private func flushBufferedFromTimer() {
+        guard bufferedBase != nil else { return }
+        if !full && reconciliationID == nil {
+            do { try validateRoot() }
+            catch { retryReconciliation(error); return }
+        }
+        do {
+            try persistBuffered(allowUnvalidatedRoot: true)
+            if full || topologyPending || !dirty.isEmpty || !shallowDirty.isEmpty { schedule(delay: 0.01) }
+        } catch { retryPersistence(error) }
+    }
+
+    private func retryPersistence(_ error: Error) {
+        persistenceRetryAt = monotonicMilliseconds() + max(5, persistenceSeconds) * 1000
+        updateInfo { $0.lastError = String(describing: error); $0.state = "degraded" }
+        guard !persistenceScheduled else { return }
+        persistenceScheduled = true
+        queue.asyncAfter(deadline: .now() + max(5, persistenceSeconds)) { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.persistenceScheduled = false
+            self.flushBufferedFromTimer()
+        }
+    }
+
+    private func persistBuffered(allowUnvalidatedRoot: Bool = false, forTopologyTransition: Bool = false) throws {
+        guard bufferedBase != nil else { return }
+        if !allowUnvalidatedRoot && !full && reconciliationID == nil { try validateRoot() }
+        try measuredIO("persist-buffer") { try persistBufferedImpl(forTopologyTransition: forTopologyTransition) }
+    }
+    private func persistBufferedImpl(forTopologyTransition: Bool = false) throws {
+        guard let base = bufferedBase, let previous = durableSnapshot, let latest = current,
+              let writer, var replacement = tree, var position = bufferedPosition else { return }
+        if full || reconciliationID != nil || !recoveryValidated {
+            position = RecoveryPosition(binding: position.binding, eventID: 0,
+                lastFullScan: position.lastFullScan, hostScope: position.hostScope, volumeCheckpoint: nil)
+        } else if topologyPending && !forTopologyTransition {
+            let durable = try writer.recoveryHeader()
+            position = RecoveryPosition(binding: position.binding, eventID: durable?.eventID ?? 0,
+                lastFullScan: durable?.lastFullScan ?? position.lastFullScan,
+                hostScope: durable?.hostScope ?? position.hostScope, volumeCheckpoint: durable?.volumeCheckpoint)
+        }
+        let changes: ReconciliationDeltaBatch = bufferedCoordinates ?
+            .coordinates(try CoordinateDeltaBatch(from: base.entries, to: replacement.entries,
+                oldIdentities: previous.identities, newIdentities: latest.identities)) :
+            .paths(DeltaSegment.reconciliationBatch(from: base, to: replacement, touching: bufferedPaths,
+                oldIdentities: previous.identities, newIdentities: latest.identities))
+        try hooks.beforeBufferedCommit?()
+        let snapshot = try writer.commitPaged(previous: previous, replacement: replacement, changes: changes,
+            token: writer.nextToken(), position: position, prepared: latest)
+        if let ids = snapshot.identities { replacement.entries = ids.entryTable }
+        bufferedBase = nil; bufferedPaths.removeAll(); bufferedPathBytes = 0
+        bufferedCoordinates = false; bufferedPosition = nil; persistenceRetryAt = 0
+        durableEventIDState = position.eventID
+        durableVolumeCheckpointState = position.volumeCheckpoint
+        installCommittedTree(&replacement)
+        publish(snapshot)
+        updateInfo {
+            $0.durableEventID = position.eventID
+            $0.durableVolumeCursors = position.volumeCheckpoint?.cursors
+            $0.lastError = nil
+            if $0.state == "degraded" { $0.state = replacement.coverage.isPartial ? "partial" : "watching" }
+        }
+    }
+
     private func flush() {
-        guard !stopped, let writer, var replacement = tree else { return }
+        guard !stopped, let writer, tree != nil else { return }
         scheduled = false
+        lastFlushAt = monotonicMilliseconds()
+        if bufferedBase != nil, persistenceRetryAt > monotonicMilliseconds() {
+            schedule(delay: max(0.25, (persistenceRetryAt - monotonicMilliseconds()) / 1000))
+            return
+        }
+        if topologyPending, reconciliationID == nil, !full {
+            let now = monotonicMilliseconds()
+            if now < topologySettledAt {
+                let hasReadyWork = dirty.contains { !isDeferredDuringTopologySettle($0) } ||
+                    shallowDirty.contains { !isDeferredDuringTopologySettle($0) }
+                if !hasReadyWork {
+                    schedule(delay: max(0.05, (topologySettledAt - now) / 1000))
+                    return
+                }
+            } else {
+                do {
+                    if try !repairVolumeTopology() { requireFullScan("volume-inventory-changed") }
+                } catch {
+                    recordRepair("topology-failed", String(describing: error))
+                    requireFullScan("volume-transition-repair-failed")
+                    updateInfo { $0.lastError = String(describing: error) }
+                }
+                if !full, dirty.isEmpty, shallowDirty.isEmpty {
+                    if topologyPending {
+                        schedule(delay: max(0.05, (topologySettledAt - monotonicMilliseconds()) / 1000))
+                    } else {
+                        // An unrelated mount did not change any indexed scope or
+                        // applied cursor. Do not manufacture a checkpoint write.
+                        updateInfo { $0.pendingPaths = 0; $0.state = tree!.coverage.isPartial ? "partial" : "watching" }
+                    }
+                    return
+                }
+            }
+        }
+        guard var replacement = tree else { return }
         // A dropped event invalidates the scan candidate, not later precise
         // updates. Publish those while the scan runs, without acknowledging lost
         // history or starting a second scan. The existing scan still gets retried.
@@ -955,93 +1625,202 @@ public final class ResidentIndex {
             // Precise paths only apply to the captured root identity. Rebind a
             // replaced root/event journal instead of retrying an invalid binding
             // forever while fresh native callbacks keep adding paths.
-            do { try validateRoot() } catch { needsFull = true }
+            do { try validateRoot() } catch { needsFull = true; requireFullScan("root-validation-failed") }
         }
         // Never split a required repair, an active scan replay or mixed work.
         // Each turn yields back to status/search and newly arriving events.
-        var paths = dirty
-        let shallow = shallowDirty
-        if !needsFull && reconciliationID == nil && shallow.isEmpty {
+        let deferMountPaths = topologyPending && reconciliationID == nil && !needsFull &&
+            monotonicMilliseconds() < topologySettledAt
+        var paths = deferMountPaths ? dirty.filter { !isDeferredDuringTopologySettle($0) } : dirty
+        let shallow = deferMountPaths ? shallowDirty.filter { !isDeferredDuringTopologySettle($0) } : shallowDirty
+        if !needsFull && reconciliationID == nil && shallow.isEmpty && !deferMountPaths {
             let verified = verifiedDeletionPaths == paths
             if let batch = deletionBatch(paths, missing: verified ? { _ in true } : isConfirmedMissing) {
                 paths = batch
                 verifiedDeletionPaths = dirty.subtracting(batch)
             } else { verifiedDeletionPaths = nil }
         } else { verifiedDeletionPaths = nil }
-        dirty.subtract(paths); shallowDirty.removeAll()
-        if needsFull { full = false; dirty.removeAll() }
-        let hasRemaining = !dirty.isEmpty
         updateInfo { $0.state = "updating" }
-        do {
-            if needsFull {
+        if needsFull {
+            let now = monotonicMilliseconds()
+            if topologyPending && now < topologySettledAt {
+                schedule(delay: max(0.05, (topologySettledAt - now) / 1000))
+                return
+            }
+            // Flush already-published buffered updates before tearing down the
+            // watcher; if disk persistence fails, keep `full` and pending paths.
+            do { try persistBuffered(allowUnvalidatedRoot: true) }
+            catch { retryPersistence(error); return }
+            let savedReasons = pendingFullReasons
+            let priorTopologyFailures = topologyCaptureFailures
+            let previousWatcher = volumeWatcher
+            dirty.removeAll(); shallowDirty.removeAll(); full = false
+            do {
                 // Also repairs a stream invalidated by root replacement/unmount.
                 try startWatcher(perDevice: perDevice)
+                if let previousWatcher, let watcher = volumeWatcher {
+                    watcher.inheritReadOnlyCoverage(from: previousWatcher)
+                }
                 try reconcile()
-            } else {
-                try validateRoot()
-                let began = monotonicMilliseconds(), startedAt = Date()
-                // Until a required full reconciliation finishes, never persist a resumable
-                // cursor that could skip the missing events after an unexpected exit.
-                let position: RecoveryPosition
-                if hasRemaining {
-                    // Publication may advance, but replay must still cover the
-                    // unprocessed suffix after a crash or an orderly stop.
+            } catch {
+                let message = String(describing: error)
+                let attempt = priorTopologyFailures + 1
+                if (message.contains("mounted volume scope changed while starting streams") ||
+                    message.contains("mounted volume scope changed while seeding streams")),
+                   attempt < 3 {
+                    topologyCaptureFailures = attempt
+                    pendingFullReasons.formUnion(savedReasons)
+                    full = true
+                    topologyPending = true
+                    let retryMs: Double = persistenceSeconds >= 10 ? 1_500 : 250
+                    topologySettledAt = monotonicMilliseconds() + retryMs
+                    recordRepair("full-start-retry", message, fields: ["attempt": String(attempt)])
+                    schedule(delay: retryMs / 1000)
+                    return
+                }
+                retryReconciliation(error); return
+            }
+            if !dirty.isEmpty || !shallowDirty.isEmpty || (full && reconciliationID == nil) {
+                schedule(delay: 0.01)
+            } else if topologyPending && reconciliationID == nil {
+                schedule(delay: max(0.05, (topologySettledAt - monotonicMilliseconds()) / 1000))
+            }
+            hooks.incrementalBatchFinished?(status())
+            return
+        }
+        dirty.subtract(paths); shallowDirty.subtract(shallow)
+        let hasRemaining = !dirty.isEmpty || !shallowDirty.isEmpty
+        do {
+            try validateRoot()
+            let began = monotonicMilliseconds(), startedAt = Date()
+            // Until a required full reconciliation finishes, never persist a resumable
+            // cursor that could skip the missing events after an unexpected exit.
+            // While a transient topology capture retry is pending, retain the prior
+            // durable checkpoint instead of overwriting it with nil.
+            let position: RecoveryPosition
+            if (hasRemaining || topologyPending) && !full && reconciliationID == nil && recoveryValidated {
+                if let buffered = bufferedPosition, buffered.volumeCheckpoint?.scope == volumeScope {
+                    position = buffered
+                } else {
                     let durable = try writer.recoveryHeader()
                     position = RecoveryPosition(binding: binding!, eventID: durable?.eventID ?? 0,
                         lastFullScan: durable?.lastFullScan ?? lastFullScan,
                         hostScope: durable?.hostScope ?? hostScope, volumeCheckpoint: durable?.volumeCheckpoint)
-                } else {
-                    position = RecoveryPosition(binding: binding!, eventID: !full && reconciliationID == nil && recoveryValidated ? pendingID : 0,
-                        lastFullScan: lastFullScan, hostScope: hostScope,
-                        volumeCheckpoint: !full && reconciliationID == nil && recoveryValidated ? volumeScope.map {
-                            VolumeEventCheckpoint(scope: $0, cursors: pendingVolumeIDs)
-                        } : nil)
                 }
-                let inspected = try replacement.refresh(paths: paths, limit: limit, bestEffort: !strict,
-                    shallowDirectories: shallow, changeBudget: hooks.changeCaptureBudget)
-                try validateRoot()
-                var persisted = false
-                let changes = try ReconciliationDeltaBatch.incremental(from: tree!, to: replacement)
-                hooks.incrementalCoordinatePlanChosen?(replacement.requiresCoordinateChanges)
-                if !changes.isEmpty || replacement.coverage != tree?.coverage {
-                    let snapshot = try writer.commitPaged(previous: current!, replacement: replacement,
-                        changes: changes,
-                        token: writer.nextToken(), startedAt: startedAt, position: position)
+            } else {
+                position = RecoveryPosition(binding: binding!, eventID: !full && !topologyPending && reconciliationID == nil && recoveryValidated ? pendingID : 0,
+                    lastFullScan: lastFullScan, hostScope: hostScope,
+                    volumeCheckpoint: !full && !topologyPending && reconciliationID == nil && recoveryValidated ? volumeScope.map {
+                        VolumeEventCheckpoint(scope: $0, cursors: pendingVolumeIDs)
+                    } : nil)
+            }
+            let inspected = try measuredIO("refresh") {
+                try replacement.refresh(paths: paths, limit: limit, bestEffort: !strict,
+                    shallowDirectories: shallow, changeBudget: hooks.changeCaptureBudget,
+                    inspectedScope: { self.recordInspectedScope($0, count: $1) })
+            }
+            try validateRoot()
+            var persisted = false
+            let changes = try ReconciliationDeltaBatch.incremental(from: tree!, to: replacement)
+            hooks.incrementalCoordinatePlanChosen?(replacement.requiresCoordinateChanges)
+            if !changes.isEmpty || replacement.coverage != tree?.coverage {
+                if persistenceSeconds > 0, durableSnapshot?.manifest.usesMappedBase == true,
+                   changes.count <= 524_288 {
+                    let needsEarlyFlush = try measuredIO("memory-update") {
+                        try buffer(&replacement, changes: changes, position: position)
+                    }
+                    if needsEarlyFlush {
+                        do {
+                            try persistBuffered(allowUnvalidatedRoot: true)
+                            persisted = true
+                        } catch { retryPersistence(error); return }
+                    }
+                } else {
+                    // Dense bursts keep the existing streamed/compaction path;
+                    // do not build a large transient query overlay just to flush it.
+                    do { try persistBuffered(allowUnvalidatedRoot: true) }
+                    catch {
+                        dirty.formUnion(paths); shallowDirty.formUnion(shallow)
+                        retryPersistence(error); return
+                    }
+                    let snapshot = try measuredIO("commit-direct") {
+                        try writer.commitPaged(previous: current!, replacement: replacement,
+                            changes: changes,
+                            token: writer.nextToken(), startedAt: startedAt, position: position)
+                    }
                     if let identities = snapshot.identities { replacement.entries = identities.entryTable }
+                    durableEventIDState = position.eventID
+                    durableVolumeCheckpointState = position.volumeCheckpoint
                     installCommittedTree(&replacement)
                     publish(snapshot)
                     persisted = true
-                } else if let current, let identities = current.identities {
-                    persisted = try checkpointPosition(position.state(token: current.manifest.token, identities: identities))
                 }
-                let reclamation = writer.collectGarbage()
-                updateInfo {
-                    $0.reclamation = reclamation
-                    $0.incrementalBatches += 1; $0.lastInspectedEntries = inspected
-                    $0.workingSetRelocations = replacement.relocatedSubtrees
-                    $0.lastUpdateMs = monotonicMilliseconds() - began
-                    $0.lastError = nil; $0.pendingPaths = 0; $0.state = replacement.coverage.isPartial ? "partial" : "watching"
-                    if persisted {
-                        $0.durableEventID = position.eventID
-                        $0.durableVolumeCursors = position.volumeCheckpoint?.cursors
-                    }
+            } else if bufferedBase != nil {
+                bufferedPosition = position
+            } else if let current, let identities = current.identities {
+                persisted = try checkpointPosition(position.state(token: current.manifest.token, identities: identities))
+            }
+            // Persistence already reclaims after its atomic commit. A memory
+            // publication/no-op event must not enumerate index storage again.
+            let reclamation = writer.lastWrite?.reclamation ?? ReclamationReport()
+            volumeWatcher?.updateReadOnlyCoverage(replacement)
+            updateInfo {
+                $0.reclamation = reclamation
+                $0.storageReclamationPasses = UInt64(writer.reclamationPasses)
+                $0.incrementalBatches += 1; $0.lastInspectedEntries = inspected
+                $0.incrementalInspectedEntries = ($0.incrementalInspectedEntries ?? 0) + UInt64(max(0, inspected))
+                $0.workingSetRelocations = replacement.relocatedSubtrees
+                $0.lastUpdateMs = monotonicMilliseconds() - began
+                $0.lastError = nil; $0.pendingPaths = 0; $0.state = replacement.coverage.isPartial ? "partial" : "watching"
+                if persisted {
+                    $0.durableEventID = position.eventID
+                    $0.durableVolumeCursors = position.volumeCheckpoint?.cursors
                 }
             }
         } catch {
             retryReconciliation(error)
             return
         }
-        if !dirty.isEmpty || !shallowDirty.isEmpty || (full && reconciliationID == nil) { schedule(delay: 0.01) }
+        let nowAfter = monotonicMilliseconds()
+        let hasReadyRemaining = (full && reconciliationID == nil) ||
+            (!(topologyPending && nowAfter < topologySettledAt) && (!dirty.isEmpty || !shallowDirty.isEmpty)) ||
+            dirty.contains(where: { !isDeferredDuringTopologySettle($0) }) ||
+            shallowDirty.contains(where: { !isDeferredDuringTopologySettle($0) })
+        if hasReadyRemaining {
+            schedule(delay: 0.01)
+        } else if (topologyPending || !dirty.isEmpty || !shallowDirty.isEmpty) && reconciliationID == nil {
+            schedule(delay: max(0.05, (topologySettledAt - nowAfter) / 1000))
+        }
         hooks.incrementalBatchFinished?(status())
     }
+    private func recordInspectedScope(_ path: String, count: Int) {
+        guard count > 0 else { return }
+        updateInfo {
+            var scopes = $0.inspectedByDirectory ?? [:]
+            if scopes[path] != nil || scopes.count < 32 { scopes[path, default: 0] += UInt64(count) }
+            else if let smallest = scopes.min(by: { $0.value < $1.value }), UInt64(count) > smallest.value {
+                $0.otherInspectedEntries = ($0.otherInspectedEntries ?? 0) + smallest.value
+                scopes.removeValue(forKey: smallest.key); scopes[path] = UInt64(count)
+            } else { $0.otherInspectedEntries = ($0.otherInspectedEntries ?? 0) + UInt64(count) }
+            $0.inspectedByDirectory = scopes
+        }
+    }
+
     /// Metadata/content events frequently leave the indexed row unchanged.
     /// Coalesce only their cursors; actual file-index edits stay durable before
     /// publication. A crash replays from the older durable cursor.
     private func checkpointPosition(_ state: RecoveryState) throws -> Bool {
-        let interval = 5000.0
+        // Avoid redundant SQLite F_FULLFSYNC writes when neither cursor nor scope changed.
+        if state.eventID == durableEventIDState && state.volumeCheckpoint == durableVolumeCheckpointState {
+            pendingCheckpoint = nil
+            return false
+        }
+        let interval = max(5000.0, persistenceSeconds * 1000)
         let elapsed = monotonicMilliseconds() - lastCheckpointAt
         if elapsed >= interval {
-            try writer!.savePosition(state)
+            try measuredIO("checkpoint") { try writer!.savePosition(state) }
+            durableEventIDState = state.eventID
+            durableVolumeCheckpointState = state.volumeCheckpoint
             pendingCheckpoint = nil; lastCheckpointAt = monotonicMilliseconds()
             return true
         }
@@ -1051,7 +1830,8 @@ public final class ResidentIndex {
             queue.asyncAfter(deadline: .now() + max(0, interval - elapsed) / 1000) { [weak self] in
                 guard let self else { return }
                 self.checkpointScheduled = false
-                guard !self.stopped, self.recoveryValidated, !self.full, self.reconciliationID == nil,
+                guard !self.stopped, self.recoveryValidated, !self.full, !self.topologyPending,
+                      self.reconciliationID == nil,
                       let state = self.pendingCheckpoint, state.token == self.current?.manifest.token,
                       self.writer != nil else { return }
                 do {
@@ -1066,6 +1846,32 @@ public final class ResidentIndex {
         }
         return false
     }
+
+    /// Only acknowledge an already-applied durable generation. A delayed
+    /// topology checkpoint cannot be mistaken for missing history on the next
+    /// mount change, nor advance over an unpublished memory generation.
+    private func persistPendingCheckpoint(forTopologyTransition: Bool = false) throws {
+        guard let state = pendingCheckpoint, bufferedBase == nil, !full, (!topologyPending || forTopologyTransition),
+              reconciliationID == nil, recoveryValidated,
+              let durable = durableSnapshot, current?.manifest.token == durable.manifest.token,
+              state.token == durable.manifest.token, let ids = durable.identities,
+              state.session == ids.session, state.nextID == ids.nextID,
+              state.binding == binding, state.volumeCheckpoint?.scope == volumeScope else { return }
+        if state.eventID == durableEventIDState && state.volumeCheckpoint == durableVolumeCheckpointState {
+            pendingCheckpoint = nil
+            return
+        }
+        try validateRoot()
+        try measuredIO("checkpoint") { try writer!.savePosition(state) }
+        durableEventIDState = state.eventID
+        durableVolumeCheckpointState = state.volumeCheckpoint
+        pendingCheckpoint = nil; lastCheckpointAt = monotonicMilliseconds()
+        updateInfo { $0.durableEventID = state.eventID; $0.durableVolumeCursors = state.volumeCheckpoint?.cursors }
+    }
+    /// A serialized durability barrier for an owner preparing a service handoff.
+    func flushAppliedCheckpoint() throws {
+        try queue.sync { try persistBuffered(); try persistPendingCheckpoint() }
+    }
     /// Called only after the durable commit/checkpoint has succeeded. Event
     /// ingress and reconciliation replay have their own pending path sets.
     private func installCommittedTree(_ replacement: inout IncrementalTree) {
@@ -1075,12 +1881,17 @@ public final class ResidentIndex {
     }
 
     private func retryReconciliation(_ error: Error) {
+        let message = String(describing: error)
+        let reset = Self.isRootJournalReset(message)
+        if !reset { repairFailureStreak += 1 }
+        let delay = reset ? 5 : Self.repairRetryDelay(failureStreak: repairFailureStreak)
+        recordRepair("repair-failed", message, fields: ["streak": String(repairFailureStreak), "retryInSeconds": String(Int(delay))])
         verifiedDeletionPaths = nil
         // No failed candidate is published. Retry even without another filesystem event.
-        full = true
+        requireFullScan(reset ? "root-validation-failed" : "update-or-scan-failed")
         recoveryValidated = false
         if reconciliationID != nil { reconciliationInvalidated = true }
-        schedule(delay: 5)
-        updateInfo { $0.lastError = String(describing: error); $0.state = "degraded" }
+        schedule(delay: delay)
+        updateInfo { $0.lastError = message; $0.state = "degraded" }
     }
 }

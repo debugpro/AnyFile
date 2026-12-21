@@ -84,15 +84,21 @@ struct IdentityBindings {
             throw invalidIndex("invalid or duplicate identity binding")
         }
         setLocal(stable, at: local)
-        let originalLocal = base.flatMap { $0.baseRow(for: stable) }.map { $0 + 1 }
-        if originalLocal == local { reverse[stable] = nil }
+        if baseStable(at: local) == stable { reverse[stable] = nil }
         else { reverse[stable] = UInt64(local) }
         count += 1
     }
 
+    /// The validated forward/reverse bijection proves an existing pair without
+    /// searching the full mapped ID permutation. Overrides still take precedence.
+    func matches(local: UInt32, stable: UInt64) -> Bool {
+        guard stable > 0, self.stable(at: local) == stable else { return false }
+        if let explicit = reverse[stable] { return explicit == UInt64(local) }
+        return ownedLocal == nil && baseStable(at: local) == stable
+    }
+
     mutating func unbind(local: UInt32, expectedStable: UInt64) throws {
-        guard expectedStable > 0, stable(at: local) == expectedStable,
-              self.local(for: expectedStable) == local else {
+        guard matches(local: local, stable: expectedStable) else {
             throw invalidIndex("identity unbind differs from expected pair")
         }
         setLocal(0, at: local)

@@ -64,7 +64,7 @@ final class StagedSegment {
     }
     /// Section writers use positional output; the staging owner still enforces
     /// the same inode lease, failure cleanup and durability before publication.
-    init(directory: URL, rawWrite body: (Int32) throws -> Int) throws {
+    init(directory: URL, sync: Bool = true, rawWrite body: (Int32) throws -> Int) throws {
         (url, descriptor) = try Self.create(directory)
         do {
             let count = try body(descriptor)
@@ -72,13 +72,20 @@ final class StagedSegment {
             guard count > 0, fstat(descriptor, &info) == 0, info.st_size == count else {
                 throw invalidIndex("staging section length mismatch")
             }
-            guard fsync(descriptor) == 0, fcntl(descriptor, F_FULLFSYNC) == 0 else {
-                throw posixError("Synchronize staging section segment")
+            if sync {
+                guard fsync(descriptor) == 0, fcntl(descriptor, F_FULLFSYNC) == 0 else {
+                    throw posixError("Synchronize staging section segment")
+                }
             }
             byteCount = count
         } catch {
             unlink(url.path); close(descriptor); descriptor = -1
             throw error
+        }
+    }
+    func synchronize() throws {
+        guard descriptor >= 0, fsync(descriptor) == 0, fcntl(descriptor, F_FULLFSYNC) == 0 else {
+            throw posixError("Synchronize staging section segment")
         }
     }
     private static func create(_ directory: URL) throws -> (URL, Int32) {
