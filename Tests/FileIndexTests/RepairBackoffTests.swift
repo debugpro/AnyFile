@@ -38,4 +38,12 @@ final class RepairBackoffTests: XCTestCase {
         XCTAssertEqual(failures.count, 64)
         XCTAssertEqual(failures.first?["id"], "36")
     }
+
+    func testDropStormCooldownScheduleEscalatesAndCaps() {
+        XCTAssertEqual(ResidentIndex.dropStormCooldownSeconds(streak: 0), 0)
+        XCTAssertEqual(ResidentIndex.dropStormCooldownSeconds(streak: 1), 15)
+        XCTAssertEqual(ResidentIndex.dropStormCooldownSeconds(streak: 2), 30)
+        XCTAssertEqual(ResidentIndex.dropStormCooldownSeconds(streak: 3), 60)
+        XCTAssertEqual(ResidentIndex.dropStormCooldownSeconds(streak: 10), 60)
+    }
 }

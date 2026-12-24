@@ -830,4 +830,41 @@ final class BufferedPersistenceTests: XCTestCase {
         XCTAssertFalse((status.repairEvents ?? []).contains { ($0["detail"] ?? "").contains("durable inventory differs") })
     }
 
+    func testRepeatedUserDroppedEventsCoalesceDuringStormAndApplyAllFilesOnceQuiet() throws {
+        try put("stable.txt")
+        var hooks = ResidentTestHooks(suppressNativeEvents: true)
+        hooks.droppedEventStormWindowMilliseconds = 60_000
+        hooks.droppedEventCooldownSeconds = { streak in streak > 0 ? 0.6 : 0 }
+        let resident = try ResidentIndex(store: store, root: root.path, limit: 1000, strict: false,
+            reconcileSeconds: 300, backgroundStartup: false, hooks: hooks, persistenceSeconds: 60)
+        defer { resident.stop() }
+        XCTAssertEqual(resident.status().fullScans, 1)
+
+        // 1) Isolated first UserDropped runs promptly with zero storm cooldown.
+        try put("first.txt")
+        resident.receive([FileEvent(path: root.path, flags: UInt32(kFSEventStreamEventFlagUserDropped))])
+        try wait { resident.status().fullScans == 2 && (try? resident.view().0.entry(atPath: self.root.path + "/first.txt")) != nil }
+
+        // 2) Rapid burst of 3 UserDropped events within the storm window slides the quiet
+        //    cooldown and coalesces into ONE single full scan once the burst quiets down.
+        for i in 1...3 {
+            try put("storm-\(i).txt", "payload-\(i)")
+            resident.receive([FileEvent(path: root.path, flags: UInt32(kFSEventStreamEventFlagUserDropped))])
+            if i < 3 { Thread.sleep(forTimeInterval: 0.25) }
+        }
+        // Still coalescing immediately after the 3rd burst event.
+        XCTAssertEqual(resident.status().fullScans, 2)
+
+        // Once quiet for 0.6s, exactly 1 coalesced full scan runs and captures all 3 files.
+        try wait {
+            resident.status().fullScans == 3 &&
+                (try? resident.view().0.entry(atPath: self.root.path + "/storm-3.txt")) != nil
+        }
+        let view = try resident.view().0
+        XCTAssertNotNil(view.entry(atPath: root.path + "/storm-1.txt"))
+        XCTAssertNotNil(view.entry(atPath: root.path + "/storm-2.txt"))
+        XCTAssertNotNil(view.entry(atPath: root.path + "/storm-3.txt"))
+        XCTAssertEqual(resident.status().fullScans, 3)
+    }
+
 }

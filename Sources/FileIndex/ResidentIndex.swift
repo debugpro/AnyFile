@@ -35,6 +35,8 @@ struct ResidentTestHooks {
     var beforeReconciliationSeed: (() throws -> Void)?
     var isNoBrowseMount: ((String) -> Bool)?
     var noBrowseSettleMilliseconds: Double?
+    var droppedEventStormWindowMilliseconds: Double?
+    var droppedEventCooldownSeconds: ((Int) -> Double)?
 }
 
 /// Serialized updates and a short publication lock. Search owns a complete immutable generation.
@@ -107,6 +109,11 @@ public final class ResidentIndex {
     private var topologySettledAt: Double = 0
     private var topologyCaptureFailures = 0
     private var repairFailureStreak = 0
+    private var droppedEventStormStreak = 0
+    private var lastDroppedFullScanAt: Double = 0
+    private var droppedEventCooldownUntil: Double = 0
+    private var droppedEventDeferLoggedUntil: Double = 0
+    private var activeScanHasDropReason = false
     private var pendingFullReasons = Set<String>()
     private var drainQueued = false
     private var incomingID: UInt64 = 0
@@ -501,6 +508,33 @@ public final class ResidentIndex {
     }
     /// 5s, 15s, 45s, 135s, then 300s. Repeated failures of the same repair must not
     /// become a back-to-back full-disk scan loop.
+    static func dropStormCooldownSeconds(streak: Int) -> Double {
+        guard streak > 0 else { return 0 }
+        let schedule: [Double] = [15, 30, 60]
+        return schedule[min(streak - 1, schedule.count - 1)]
+    }
+    private var isDroppedEventOnlyFullScan: Bool {
+        !pendingFullReasons.isEmpty &&
+        pendingFullReasons.allSatisfy {
+            $0 == "user-dropped-events" || $0 == "kernel-dropped-events" || $0 == "scan-invalidated-by-events"
+        }
+    }
+    private func recordDroppedEventStormIfNeeded(reasons: Set<String>, now: Double) {
+        guard reasons.contains("user-dropped-events") || reasons.contains("kernel-dropped-events") else { return }
+        let stormWindowMs = hooks.droppedEventStormWindowMilliseconds ?? (persistenceSeconds >= 10 ? 120_000 : 0)
+        guard stormWindowMs > 0 else { return }
+        let inRecentStorm = (lastDroppedFullScanAt > 0 && now - lastDroppedFullScanAt <= stormWindowMs) ||
+            reconciliationID != nil || droppedEventCooldownUntil > now
+        if !inRecentStorm {
+            droppedEventStormStreak = 0
+            droppedEventCooldownUntil = 0
+            return
+        }
+        let streak = max(1, droppedEventStormStreak)
+        let cooldown = hooks.droppedEventCooldownSeconds?(streak) ?? Self.dropStormCooldownSeconds(streak: streak)
+        guard cooldown > 0 else { return }
+        droppedEventCooldownUntil = max(droppedEventCooldownUntil, now + cooldown * 1000)
+    }
     static func repairRetryDelay(failureStreak: Int) -> Double {
         guard failureStreak > 1 else { return 5 }
         return min(300, 5 * pow(3, Double(min(failureStreak - 1, 6))))
@@ -975,6 +1009,7 @@ public final class ResidentIndex {
             topologySettledAt = max(topologySettledAt, monotonicMilliseconds() + settleMs)
         }
         pendingFullReasons.formUnion(reasons)
+        recordDroppedEventStormIfNeeded(reasons: reasons, now: monotonicMilliseconds())
         if force || !events.isEmpty || !permissionDirs.isEmpty || !shallow.isEmpty { verifiedDeletionPaths = nil }
         if reconciliationID != nil && force { reconciliationInvalidated = true }
         if perDevice || hostScope != nil { pendingID = max(pendingID, id) }; full = full || force
@@ -1048,7 +1083,10 @@ public final class ResidentIndex {
                 !shallowDirty.contains(where: { !isDeferredDuringTopologySettle($0) })
             let delay: Double
             if full {
-                delay = topologyPending ? max(0.25, (topologySettledAt - now) / 1000) : 0.25
+                var target = now + 250
+                if topologyPending { target = max(target, topologySettledAt) }
+                if isDroppedEventOnlyFullScan, droppedEventCooldownUntil > now { target = max(target, droppedEventCooldownUntil) }
+                delay = max(0.25, (target - now) / 1000)
             } else if (dirty.isEmpty && shallowDirty.isEmpty && topologyPending) || onlyDeferredWork {
                 delay = max(0.05, (topologySettledAt - now) / 1000)
             } else if !topologyPending && persistenceSeconds >= 10 &&
@@ -1266,7 +1304,16 @@ public final class ResidentIndex {
                         }
                     }
                     if invalidated {
-                        self.requireFullScan("scan-invalidated-by-events"); self.schedule()
+                        if self.activeScanHasDropReason {
+                            self.droppedEventStormStreak = min(3, max(1, self.droppedEventStormStreak + 1))
+                            self.lastDroppedFullScanAt = monotonicMilliseconds()
+                        }
+                        self.activeScanHasDropReason = false
+                        self.requireFullScan("scan-invalidated-by-events")
+                        let now = monotonicMilliseconds()
+                        let wait = self.isDroppedEventOnlyFullScan && self.droppedEventCooldownUntil > now ?
+                            max(0.25, (self.droppedEventCooldownUntil - now) / 1000) : 0.25
+                        self.schedule(delay: wait)
                         return
                     }
                     do {
@@ -1431,6 +1478,11 @@ public final class ResidentIndex {
         identityBinding = binding; lastFullScan = position.lastFullScan
         recoveryValidated = true
         repairFailureStreak = 0
+        if activeScanHasDropReason {
+            lastDroppedFullScanAt = monotonicMilliseconds()
+            droppedEventStormStreak = min(3, droppedEventStormStreak + 1)
+            activeScanHasDropReason = false
+        }
         volumeWatcher?.updateReadOnlyCoverage(replacement)
         timer?.schedule(deadline: .now() + reconcileInterval, repeating: reconcileInterval)
         let reclamation = writer.lastWrite?.reclamation ?? writer.collectGarbage()
@@ -1647,11 +1699,25 @@ public final class ResidentIndex {
                 schedule(delay: max(0.05, (topologySettledAt - now) / 1000))
                 return
             }
+            if isDroppedEventOnlyFullScan && now < droppedEventCooldownUntil {
+                if droppedEventDeferLoggedUntil != droppedEventCooldownUntil {
+                    droppedEventDeferLoggedUntil = droppedEventCooldownUntil
+                    recordRepair("drop-storm-defer", "coalescing burst", fields: [
+                        "streak": String(max(1, droppedEventStormStreak)),
+                        "waitSeconds": String(Int(((droppedEventCooldownUntil - now) / 1000).rounded(.up)))
+                    ])
+                }
+                schedule(delay: max(0.05, (droppedEventCooldownUntil - now) / 1000))
+                return
+            }
             // Flush already-published buffered updates before tearing down the
             // watcher; if disk persistence fails, keep `full` and pending paths.
             do { try persistBuffered(allowUnvalidatedRoot: true) }
             catch { retryPersistence(error); return }
             let savedReasons = pendingFullReasons
+            activeScanHasDropReason = savedReasons.contains("user-dropped-events") || savedReasons.contains("kernel-dropped-events")
+            droppedEventCooldownUntil = 0
+            droppedEventDeferLoggedUntil = 0
             let priorTopologyFailures = topologyCaptureFailures
             let previousWatcher = volumeWatcher
             dirty.removeAll(); shallowDirty.removeAll(); full = false
